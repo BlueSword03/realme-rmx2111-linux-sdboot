@@ -54,15 +54,45 @@ static struct btn g_btns[] = {
     { "UPTIME",  60,  560, 460, 260, C_YELLOW, 2 },
     { "MEMORY",  560, 560, 460, 260, C_YELLOW, 3 },
     { "TOUCH",   60,  860, 460, 260, C_BLUE,   4 },
-    { "ABOUT",   560, 860, 460, 260, C_BLUE,   5 },
+    { "DISPLAY", 560, 860, 460, 260, C_GREEN,  5 },
 };
 #define NBTN ((int)(sizeof(g_btns)/sizeof(g_btns[0])))
 
 #define CONTENT_Y   1220
 #define CONTENT_H   780      /* 到 2000 为止，下方 2060 留给状态栏 */
 
+/* ---- 内容区栅格 ----
+ * 内容区边框: x = CONTENT_X .. CONTENT_X + CONTENT_W - 1, 线宽 3
+ * 所有元素都必须落在 [CONTENT_X + CONTENT_PAD, ... - CONTENT_PAD] 之内，
+ * 坐标一律由这几个常量推导，避免手算出界（v2 曾把按钮算到 x=1080 屏外）。 */
+#define CONTENT_X   40
+#define CONTENT_W   (SCR_W - 2 * CONTENT_X)     /* 1000 */
+#define CONTENT_PAD 40
+#define INNER_X     (CONTENT_X + CONTENT_PAD)              /* 80 */
+#define INNER_W     (CONTENT_W - 2 * CONTENT_PAD)          /* 920 */
+#define INNER_R     (INNER_X + INNER_W)                    /* 1000，右内边距起点 */
+
+/* 亮度页元素（相对内容区） */
+#define BRI_TITLE_Y  (CONTENT_Y)
+#define BRI_TITLE_H  90
+#define BRI_VALUE_Y  (CONTENT_Y + 140)          /* 1360 */
+#define BRI_BAR_Y    (CONTENT_Y + 270)          /* 1490 */
+#define BRI_BAR_H    110
+#define BRI_BTN_Y    (CONTENT_Y + 460)          /* 1680 */
+#define BRI_BTN_H    120
+#define BRI_BTN_GAP  40
+#define BRI_BTN_W    ((INNER_W - 2 * BRI_BTN_GAP) / 3)   /* 280 */
+
+/* 背光范围：实测硬件上限 2047（写入 2048..4095 不报错但亮度不再变化） */
+#define BL_MAX       2047
+#define BL_DIM       120
+#define BL_MID       700
+
 static int g_hover = -1;
 static int g_run = 1;
+static int g_page_bright;      /* 1 = 当前显示亮度页，用于条带命中 */
+
+static void tx_flush_page(void) {}   /* 占位：v1 为逐条发送，无需批量提交 */
 
 /* ---- socket ---- */
 static int send_cmd(const char *cmd) {
@@ -314,14 +344,88 @@ static void do_about(void) {
     show_message("ABOUT", lines, (int)(sizeof(lines)/sizeof(lines[0])));
 }
 
+/* ---- 亮度页 ----
+ * 背光通过合成器的 bright 命令写入，合成器负责夹紧到 [1, BL_MAX]。
+ * 这里只做 UI 与命中，不直接碰 sysfs。 */
+static int g_bright = BL_MAX;
+
+static void set_bright(int v) {
+    if (v > BL_MAX) v = BL_MAX;
+    if (v < 1) v = 1;
+    g_bright = v;
+    char b[64];
+    snprintf(b, sizeof(b), "bright %d", v);
+    send_cmd(b);
+}
+
+static void draw_bright(void) {
+    clear_content();
+    content_header("DISPLAY  /  BRIGHTNESS", C_BTN_HI);
+
+    char buf[64];
+    int sc = 4, lh = 8 * sc;
+
+    /* 当前值 */
+    snprintf(buf, sizeof(buf), "Current  %d / %d", g_bright, BL_MAX);
+    cmd_text(INNER_X, BRI_VALUE_Y, sc, buf, C_WHITE);
+
+    /* 亮度轨：整宽 INNER_W，右端严格等于 INNER_R */
+    cmd_rect(INNER_X, BRI_BAR_Y, INNER_W, BRI_BAR_H, C_BTN_BD);
+    int fill = (int)((long long)INNER_W * g_bright / BL_MAX);
+    if (fill > 0) cmd_rect(INNER_X, BRI_BAR_Y, fill, BRI_BAR_H, C_GREEN);
+    cmd_frame(INNER_X, BRI_BAR_Y, INNER_W, BRI_BAR_H, 3, C_WHITE);
+
+    /* 三档预设：等宽，由 BRI_BTN_W/GAP 推导，末端 = INNER_R */
+    static const char *names[3] = { "DIM", "MID", "MAX" };
+    for (int k = 0; k < 3; k++) {
+        int bx = INNER_X + k * (BRI_BTN_W + BRI_BTN_GAP);
+        cmd_rect(bx, BRI_BTN_Y, BRI_BTN_W, BRI_BTN_H, C_BTN_BG);
+        cmd_frame(bx, BRI_BTN_Y, BRI_BTN_W, BRI_BTN_H, 3, C_BTN_BD);
+        int tw = (int)strlen(names[k]) * lh;
+        cmd_text(bx + (BRI_BTN_W - tw) / 2, BRI_BTN_Y + (BRI_BTN_H - lh) / 2,
+                 sc, names[k], C_WHITE);
+    }
+
+    /* 提示 */
+    cmd_text(INNER_X, BRI_BTN_Y + BRI_BTN_H + 40, 3,
+             "Tap the bar or a preset", C_GRAY);
+}
+
+/* 亮度页内的条带命中；返回 1 表示已处理 */
+static int bright_hit(int x, int y) {
+    if (!g_page_bright) return 0;
+
+    if (y >= BRI_BAR_Y && y < BRI_BAR_Y + BRI_BAR_H &&
+        x >= INNER_X && x < INNER_R) {
+        int v = (int)((long long)(x - INNER_X) * BL_MAX / INNER_W);
+        set_bright(v);
+        draw_bright();
+        return 1;
+    }
+
+    if (y >= BRI_BTN_Y && y < BRI_BTN_Y + BRI_BTN_H) {
+        int vals[3] = { BL_DIM, BL_MID, BL_MAX };
+        for (int k = 0; k < 3; k++) {
+            int bx = INNER_X + k * (BRI_BTN_W + BRI_BTN_GAP);
+            if (x >= bx && x < bx + BRI_BTN_W) {
+                set_bright(vals[k]);
+                draw_bright();
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 static void run_action(int id) {
+    g_page_bright = 0;              /* 先关掉，避免旧页面的条带误命中 */
     switch (id) {
-    case 0: do_system();  break;
-    case 1: do_network(); break;
-    case 2: do_uptime();  break;
-    case 3: do_memory();  break;
-    case 4: do_touch();   break;
-    case 5: do_about();   break;
+    case 0: do_system();      break;
+    case 1: do_network();     break;
+    case 2: do_uptime();      break;
+    case 3: do_memory();      break;
+    case 4: do_touch();       break;
+    case 5: draw_bright(); g_page_bright = 1; break;
     }
 }
 
@@ -417,6 +521,9 @@ int main(void) {
                             draw_buttons();
                             run_action(id);
                             usleep(150000);
+                        } else {
+                            /* 不在按钮上：可能是亮度页的条带或预设 */
+                            bright_hit(press_x, press_y);
                         }
                         g_hover = -1;
                         draw_buttons();
@@ -457,6 +564,8 @@ int main(void) {
                         draw_buttons();
                         run_action(id);
                         usleep(150000);
+                    } else {
+                        bright_hit(press_x, press_y);
                     }
                     g_hover = -1;
                     draw_buttons();
