@@ -74,11 +74,16 @@ struct drm_mode_crtc {
 struct drm_mode_fb_cmd {
     uint32_t fb_id,width,height,pitch,bpp,depth,handle;
 };
+struct drm_mode_crtc_page_flip {
+    uint32_t crtc_id, fb_id, flags, reserved;
+    uint64_t user_data;
+};
 
 #define DRM_IOCTL_MODE_GETRESOURCES  DRM_IOWR(0xA0, struct drm_mode_card_res)
 #define DRM_IOCTL_MODE_SETCRTC       DRM_IOWR(0xA2, struct drm_mode_crtc)
 #define DRM_IOCTL_MODE_GETCONNECTOR  DRM_IOWR(0xA7, struct drm_mode_get_connector)
 #define DRM_IOCTL_MODE_ADDFB         DRM_IOWR(0xAE, struct drm_mode_fb_cmd)
+#define DRM_IOCTL_MODE_PAGE_FLIP     DRM_IOWR(0xB0, struct drm_mode_crtc_page_flip)
 #define DRM_IOCTL_MODE_RMFB          DRM_IOWR(0xAF, uint32_t)
 #define DRM_IOCTL_MODE_CREATE_DUMB   DRM_IOWR(0xB2, struct drm_mode_create_dumb)
 #define DRM_IOCTL_MODE_MAP_DUMB      DRM_IOWR(0xB3, struct drm_mode_map_dumb)
@@ -92,8 +97,27 @@ struct drm_mode_fb_cmd {
 #define BL_MIN      1
 
 /* ---- 状态 ---- */
+/* ---- 双缓冲 ----
+ * v1 直接改正在被硬件扫描的那块内存，拖动亮度条时每帧都在改同一片区域，
+ * 硬件读到半新半旧的像素就是撕裂。
+ * 现在：所有绘制落在 g_cur（后台帧），一次性提交后 page flip 切到它，
+ * 硬件始终只扫描完整的帧。
+ */
+#define NFRAME 2
+
 static int   g_fd = -1;
-static uint32_t *g_fb = NULL;
+static uint32_t *g_fb = NULL;          /* g_cur 的别名，绘制路径沿用 */
+static uint32_t *g_buf[NFRAME];        /* 两帧的用户空间映射 */
+static uint32_t g_fbid[NFRAME];        /* 两帧的 DRM framebuffer id */
+static uint32_t g_handle[NFRAME];      /* dumb handle */
+static int   g_cur = 0;                /* 正在绘制的那一帧 */
+static int   g_scan = 0;               /* 硬件当前扫描的那一帧 */
+static int   g_have2 = 0;              /* 第二帧是否分配成功 */
+static int   g_pflip_ok = 0;           /* page flip 是否可用 */
+
+/* 脏矩形：只把改动过的区域从 g_cur 拷到 g_scan（flip 失败时的退化路径） */
+static int g_dx0, g_dy0, g_dx1, g_dy1, g_dirty;
+
 static int   g_w = 0, g_h = 0, g_pitch = 0;
 static uint32_t g_crtc = 0, g_conn = 0;
 static uint64_t g_dumb_size = 0;
@@ -142,9 +166,18 @@ static const unsigned char font[128][8] = {
 };
 
 /* ---- 绘制 ---- */
+static inline void mark_dirty(int x, int y) {
+    if (x < g_dx0) g_dx0 = x;
+    if (y < g_dy0) g_dy0 = y;
+    if (x > g_dx1) g_dx1 = x;
+    if (y > g_dy1) g_dy1 = y;
+    g_dirty = 1;
+}
+
 static inline void putpx(int x, int y, uint32_t c) {
     if (x < 0 || x >= g_w || y < 0 || y >= g_h) return;
     g_fb[(size_t)y * (g_pitch/4) + x] = c;
+    mark_dirty(x, y);
 }
 
 static void draw_char(int x, int y, char ch, uint32_t color, int scale) {
@@ -173,9 +206,84 @@ static void fill_rect(int x, int y, int w, int h, uint32_t color) {
 }
 
 static void clear_screen(uint32_t color) {
-    for (int y = 0; y < g_h; y++)
-        for (int x = 0; x < g_w; x++)
-            putpx(x, y, color);
+    int W = g_pitch / 4;
+    for (int y = 0; y < g_h; y++) {
+        uint32_t *row = g_fb + (size_t)y * W;
+        for (int x = 0; x < g_w; x++) row[x] = color;
+    }
+    /* 整屏都变了，直接记录全屏脏区，不要逐像素更新 */
+    g_dx0 = 0; g_dy0 = 0; g_dx1 = g_w - 1; g_dy1 = g_h - 1;
+    g_dirty = 1;
+}
+
+static void dirty_reset(void) {
+    g_dx0 = g_w; g_dy0 = g_h; g_dx1 = 0; g_dy1 = 0; g_dirty = 0;
+}
+
+/* 把一个矩形区域从 src 帧拷到 dst 帧 */
+static void copy_region(int dst, int src, int x, int y, int w, int h) {
+    if (dst == src || !g_buf[dst] || !g_buf[src]) return;
+    int W = g_pitch / 4;
+    int x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
+    int x1 = x + w; if (x1 > g_w) x1 = g_w;
+    int y1 = y + h; if (y1 > g_h) y1 = g_h;
+    if (x1 <= x0 || y1 <= y0) return;
+    for (int j = y0; j < y1; j++) {
+        size_t off = (size_t)j * W + x0;
+        memcpy(g_buf[dst] + off, g_buf[src] + off, (size_t)(x1 - x0) * 4);
+    }
+}
+
+/* 提交：把脏区同步到扫描帧，然后尝试 page flip 到绘制帧。
+ *
+ * 双保险：
+ *   1. 脏区先拷到扫描帧 —— 即使 flip 不可用，画面也是完整正确的
+ *   2. flip 成功则硬件切到 g_cur，绘制帧换成另一块
+ * 硬件永远只扫描一整帧，不会读到画到一半的内容。
+ */
+static void present(void);
+static void copy_region(int dst, int src, int x, int y, int w, int h);
+
+static void present(void) {
+    if (!g_dirty) return;
+
+    if (!g_have2) { dirty_reset(); return; }   /* 单缓冲退化：只能直接改 */
+
+    /* 脏区先同步到扫描帧：即使 flip 不可用，画面也是完整正确的 */
+    int dx0 = g_dx0, dy0 = g_dy0;
+    int dw = g_dx1 - g_dx0 + 1, dh = g_dy1 - g_dy0 + 1;
+    copy_region(g_scan, g_cur, dx0, dy0, dw, dh);
+    dirty_reset();
+
+    struct drm_mode_crtc_page_flip pf;
+    memset(&pf, 0, sizeof(pf));
+    pf.crtc_id = g_crtc;
+    pf.fb_id = g_fbid[g_cur];
+    if (ioctl(g_fd, DRM_IOCTL_MODE_PAGE_FLIP, &pf) == 0) {
+        if (!g_pflip_ok) {
+            g_pflip_ok = 1;
+            fprintf(stderr, "kms: page flip enabled (double buffered)\n");
+        }
+        /* 新扫描帧 = 刚翻上去的这帧；绘制帧换成另一帧。
+         *
+         * 只把刚变的脏区同步到新绘制帧，不做整屏拷贝：
+         * 两帧本来就只有这块不同，其余内容早已一致。
+         * 整屏拷贝是 9.9 MB，拖动亮度条时脏区只有约 1.2 MB。 */
+        int nxt = 1 - g_cur;
+        copy_region(nxt, g_cur, dx0, dy0, dw, dh);
+        g_scan = g_cur;
+        g_cur = nxt;
+        g_fb = g_buf[g_cur];
+    } else {
+        if (g_pflip_ok) {
+            g_pflip_ok = 0;
+            fprintf(stderr, "kms: page flip lost (%s), copying into scan buffer\n",
+                    strerror(errno));
+        }
+        /* 退化：始终画在扫描帧上（回到 v1 行为，但仍有第一次的正确性） */
+        g_cur = g_scan;
+        g_fb = g_buf[g_cur];
+    }
 }
 
 /* ---- TTF 字体 ----
@@ -438,6 +546,16 @@ static void handle_cmd(const char *cmd) {
         while (*text == ' ') text++;
         if (v[0] >= 0 && v[1] >= 0 && v[2] > 0 && g_ttf)
             draw_text_ttf(v[0], v[1], text, col | 0xFF000000u, v[2]);
+    } else if (strcmp(op, "seek") == 0) {
+        /* seek X Y W H —— 声明接下来只重画这块区域。
+         *
+         * 双缓冲下，绘制帧和扫描帧是两块内存。客户端如果只重画局部
+         * （拖动亮度条、状态栏刷新），绘制帧里那块可能是上一次的旧内容，
+         * 提交后就会看到残影。seek 让合成器先把该区域从扫描帧拷过来，
+         * 之后的局部绘制就是「在原内容上改」，不会丢东西。 */
+        int x, y, w, h;
+        if (sscanf(cmd, "seek %d %d %d %d", &x, &y, &w, &h) == 4)
+            copy_region(g_cur, g_scan, x, y, w, h);
     } else if (strcmp(op, "bright") == 0) {
         int n = 0;
         if (sscanf(cmd, "bright %d", &n) == 1) bl_set(n);
@@ -481,7 +599,16 @@ static void *socket_thread(void *arg) {
 
         char buf[512] = {0};
         ssize_t n = read(cli, buf, sizeof(buf) - 1);
-        if (n > 0) handle_cmd(buf);
+        if (n > 0) {
+            /* 一条连接可能带多行命令（客户端批量发送时）。
+             * 全部执行完再提交一次，避免中间态被翻到屏幕上。 */
+            char *save = NULL, *line = strtok_r(buf, "\n", &save);
+            while (line) {
+                handle_cmd(line);
+                line = strtok_r(NULL, "\n", &save);
+            }
+            present();
+        }
         close(cli);
     }
     close(srv);
@@ -548,48 +675,83 @@ static int kms_init(void) {
     fprintf(stderr, "kms: picked connector %u (type=%u) mode %ux%u\n",
             g_conn, ctype, g_w, g_h);
 
-    /* 创建 dumb buffer */
-    struct drm_mode_create_dumb creq;
-    memset(&creq, 0, sizeof(creq));
-    creq.width = g_w; creq.height = g_h; creq.bpp = 32;
-    if (ioctl(g_fd, DRM_IOCTL_MODE_CREATE_DUMB, &creq) < 0) goto fail;
-    g_dumb_handle = creq.handle;
-    g_pitch = creq.pitch;
-    g_dumb_size = creq.size;
+    /* 创建两帧 dumb buffer：一帧给硬件扫描，一帧用于绘制 */
+    for (int i = 0; i < NFRAME; i++) {
+        struct drm_mode_create_dumb creq;
+        memset(&creq, 0, sizeof(creq));
+        creq.width = g_w; creq.height = g_h; creq.bpp = 32;
+        if (ioctl(g_fd, DRM_IOCTL_MODE_CREATE_DUMB, &creq) < 0) {
+            if (i == 0) goto fail;
+            break;                    /* 第二帧失败：退化单缓冲 */
+        }
+        if (i == 0) {
+            g_dumb_handle = creq.handle;
+            g_pitch = creq.pitch;
+            g_dumb_size = creq.size;
+        }
 
-    struct drm_mode_fb_cmd fbq;
-    memset(&fbq, 0, sizeof(fbq));
-    fbq.width = g_w; fbq.height = g_h; fbq.pitch = g_pitch;
-    fbq.bpp = 32; fbq.depth = 24; fbq.handle = g_dumb_handle;
-    if (ioctl(g_fd, DRM_IOCTL_MODE_ADDFB, &fbq) < 0) goto fail;
-    g_fb_id = fbq.fb_id;
+        struct drm_mode_fb_cmd fbq;
+        memset(&fbq, 0, sizeof(fbq));
+        fbq.width = g_w; fbq.height = g_h; fbq.pitch = creq.pitch;
+        fbq.bpp = 32; fbq.depth = 24; fbq.handle = creq.handle;
+        if (ioctl(g_fd, DRM_IOCTL_MODE_ADDFB, &fbq) < 0) {
+            if (i == 0) goto fail;
+            break;
+        }
 
-    struct drm_mode_map_dumb mreq;
-    memset(&mreq, 0, sizeof(mreq));
-    mreq.handle = g_dumb_handle;
-    if (ioctl(g_fd, DRM_IOCTL_MODE_MAP_DUMB, &mreq) < 0) goto fail;
+        struct drm_mode_map_dumb mreq;
+        memset(&mreq, 0, sizeof(mreq));
+        mreq.handle = creq.handle;
+        if (ioctl(g_fd, DRM_IOCTL_MODE_MAP_DUMB, &mreq) < 0) {
+            if (i == 0) goto fail;
+            break;
+        }
 
-    g_fb = mmap(0, g_dumb_size, PROT_READ|PROT_WRITE, MAP_SHARED, g_fd, mreq.offset);
-    if (g_fb == MAP_FAILED) { g_fb = NULL; goto fail; }
+        void *p = mmap(0, creq.size, PROT_READ|PROT_WRITE, MAP_SHARED, g_fd, mreq.offset);
+        if (p == MAP_FAILED) {
+            if (i == 0) goto fail;
+            break;
+        }
+
+        g_handle[i] = creq.handle;
+        g_fbid[i]   = fbq.fb_id;
+        g_buf[i]    = (uint32_t *)p;
+        if (i == 1) g_have2 = 1;
+    }
+
+    g_fb_id = g_fbid[0];
+    g_cur = 0; g_scan = 0; g_fb = g_buf[0];
+    dirty_reset();
+
+    fprintf(stderr, "kms: buffers=%d pitch=%d size=%llu\n",
+            g_have2 ? 2 : 1, g_pitch, (unsigned long long)g_dumb_size);
 
     /* 关键：必须在 SETCRTC 之前填充显存 */
     show_welcome();
+
+    /* 第二帧也填成同样内容。
+     * 否则在 panel 首次整屏绘制之前，任何 seek 都会把一块空白帧拷进来，
+     * 屏幕上会出现黑块。这里让两帧从同一起点开始。 */
+    if (g_have2) {
+        copy_region(1, 0, 0, 0, g_w, g_h);
+    }
+    dirty_reset();
 
     fprintf(stderr, "kms: crtc=%u conn=%u fb=%u mode=%ux%u\n",
             g_crtc, g_conn, g_fb_id, g_w, g_h);
 
     struct drm_mode_crtc cr;
     memset(&cr, 0, sizeof(cr));
-    cr.crtc_id = g_crtc; cr.fb_id = g_fb_id;
+    cr.crtc_id = g_crtc; cr.fb_id = g_fbid[0];
     cr.set_connectors_ptr = (uint64_t)(uintptr_t)&g_conn;
     cr.count_connectors = 1;
     cr.mode_valid = 1;
     memcpy(&cr.mode, &mode, sizeof(mode));
     if (ioctl(g_fd, DRM_IOCTL_MODE_SETCRTC, &cr) < 0) {
         fprintf(stderr, "kms: SETCRTC failed: %s (errno=%d)\n", strerror(errno), errno);
-        munmap(g_fb, g_dumb_size);
+        if (g_buf[0]) munmap(g_buf[0], g_dumb_size);
         g_fb = NULL;
-        ioctl(g_fd, DRM_IOCTL_MODE_RMFB, &g_fb_id);
+        ioctl(g_fd, DRM_IOCTL_MODE_RMFB, &g_fbid[0]);
         goto fail;
     }
     fprintf(stderr, "kms: SETCRTC OK\n");

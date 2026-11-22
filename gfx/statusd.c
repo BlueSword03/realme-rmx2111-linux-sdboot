@@ -261,6 +261,13 @@ int main(int argc, char **argv) {
     sleep(1);
 
     while (g_run) {
+        /* 声明重绘区间，让合成器先把状态栏从扫描帧同步到绘制帧，
+         * 否则双缓冲下局部重绘会残留上一帧的内容。 */
+        char seek[64];
+        snprintf(seek, sizeof(seek), "seek 0 %d %d %d",
+                 BAR_Y - 4, SCR_W, BAR_H + 8);
+        send_cmd(seek);
+
         draw_bar();
         for (int i = 0; i < interval * 10 && g_run; i++)
             usleep(100000);
