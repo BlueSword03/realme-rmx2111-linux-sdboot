@@ -60,16 +60,23 @@ install_gui() {
     done
     ok "5 个程序 -> /opt/kms"
 
-    # 诊断工具（可选）：电源探针，用于确认电池/充电字段
-    if [[ -f "$GFX/probe_power" ]]; then
-        install -m 0755 "$GFX/probe_power" "$RFS/opt/kms/probe_power"
-        ok "诊断工具 -> /opt/kms/probe_power"
-    fi
+    # 诊断工具（可选）：电源与 WiFi 探针
+    for t in probe_power probe_wifi; do
+        if [[ -f "$GFX/$t" ]]; then
+            install -m 0755 "$GFX/$t" "$RFS/opt/kms/$t"
+        fi
+    done
+    ok "诊断工具 -> /opt/kms/probe_{power,wifi}"
 
     for f in start-gui gui-watchdog ramroot; do
         install -m 0755 "$SRC/sbin/$f" "$RFS/sbin/$f"
     done
     ok "3 个脚本 -> /sbin"
+
+    # WiFi 固件落点：内核 request_firmware() 会在 /lib/firmware 下找
+    # WIFI_RAM_CODE_soc2_0.bin / _soc2_2.bin。固件目前未取得（见 README 已知问题），
+    # 这里只建目录，用户自行放入即可，不需要重新构建镜像。
+    mkdir -p "$RFS/lib/firmware"
 
     # TTF 字体：kms-display 的 ttext 命令按 /usr/share/fonts/DejaVuSans.ttf 加载。
     # 缺失时程序会退回 8x8 点阵并打印提示，不会白屏。
