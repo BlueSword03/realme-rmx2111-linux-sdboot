@@ -625,8 +625,68 @@ static void do_log(void) {
         cmd_text(INNER_X, CONTENT_Y + 120 + i * 62, 3, buf[i], C_GRAY);
 }
 
+/* ---- 手势 ----
+ * 阈值参考 Android 的经验值：点击容差 24px（约 5mm），
+ * 滑动最小位移 120px，长按 600ms。
+ */
+static int hit_test(int x, int y);        /* 定义在后面 */
+static void run_action(int id);          /* 定义在后面 */
+
+#define TAP_SLOP     24
+#define SWIPE_MIN    120
+#define LONGPRESS_MS 600
+
+static long long now_ms(void) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (long long)tv.tv_sec * 1000 + tv.tv_usec / 1000;
+}
+
+/* 位移距离（取 X/Y 中较大的绝对值） */
+static int dist_xy(int dx, int dy) {
+    int ax = dx < 0 ? -dx : dx;
+    int ay = dy < 0 ? -dy : dy;
+    return ax > ay ? ax : ay;
+}
+
+/* 页序：手势左右滑动切换 */
+static const int g_page_order[] = { 0, 1, 2, 3, 4, 5, 6, 7 };   /* 按按钮 id 顺序 */
+#define NPAGES ((int)(sizeof(g_page_order)/sizeof(g_page_order[0])))
+static int g_page_pos = 0;                                       /* 当前页在 g_page_order 里的下标 */
+
+static void go_page(int pos) {
+    if (pos < 0) pos = 0;
+    if (pos >= NPAGES) pos = NPAGES - 1;
+    if (pos == g_page_pos) return;
+    g_page_pos = pos;
+    run_action(g_page_order[pos]);
+}
+
+/* 水平滑动：右滑上一页，左滑下一页 */
+static void swipe_h(int dir) {
+    go_page(g_page_pos + (dir > 0 ? -1 : 1));
+}
+
+/* 垂直滑动：暂时不换页，先留接口（未来做滚动） */
+static void swipe_v(int dir) {
+    (void)dir;
+}
+
+/* 长按：在按钮上显示该页；空白处长按回到首页 */
+static void long_press(int x, int y) {
+    int id = hit_test(x, y);
+    if (id >= 0) { run_action(id); return; }
+    /* 空白处长按：回到第一页 */
+    for (int i = 0; i < NPAGES; i++)
+        if (g_page_order[i] == 0) { go_page(i); return; }
+}
+
 static void run_action(int id) {
     g_page_bright = 0;              /* 先关掉，避免旧页面的条带误命中 */
+    /* 点击按钮时同步页序位置，滑动才会从当前页继发 */
+    for (int i = 0; i < NPAGES; i++) {
+        if (g_page_order[i] == id) { g_page_pos = i; break; }
+    }
     switch (id) {
     case 0: do_system();      break;
     case 1: do_network();     break;
@@ -706,9 +766,18 @@ int main(void) {
 
     struct input_event ev;
     int cur_x = 0, cur_y = 0;      /* 当前触点（slot 0） */
-    int press_x = 0, press_y = 0;  /* 按下的位置，抬起时用这个 */
     int down = 0, hover = -1;
     int cur_slot = 0;
+
+    /* 手势状态：
+     *   origin_*  按下时的坐标（绝不随滑动更新，否则抬起位置会变成最后一次坐标）
+     *   last_*    上一次移动位置，用于判断方向
+     *   t_down    按下时间，用于长按判定
+     *   moved     累计位移是否已超过阈值 —— 超过后抬起不再触发点击
+     */
+    int origin_x = 0, origin_y = 0, last_x = 0, last_y = 0;
+    int moved = 0;
+    long long t_down = 0;
 
     while (g_run) {
         ssize_t n = read(fd, &ev, sizeof(ev));
@@ -721,68 +790,81 @@ int main(void) {
                 break;
             case ABS_MT_TRACKING_ID:
                 if (ev.value == -1) {
-                    /* 该 slot 抬起 */
                     if (cur_slot == 0 && down) {
-                        int id = hit_test(press_x, press_y);
-                        fprintf(stderr, "panel: release slot0 at (%d,%d) -> btn %d\n",
-                                press_x, press_y, id);
-                        if (id >= 0) {
-                            g_hover = id;
-                            draw_buttons();
-                            run_action(id);
-                            usleep(150000);
+                        /* 手指抬起：区分点击 / 滑动 / 长按 */
+                        long long held = now_ms() - t_down;
+                        int dx = last_x - origin_x, dy = last_y - origin_y;
+
+                        if (!moved && held < LONGPRESS_MS) {
+                            /* 点击：用按下点做命中，而不是抬起点 */
+                            int id = hit_test(origin_x, origin_y);
+                            fprintf(stderr, "panel: tap %d,%d -> btn %d\n",
+                                    origin_x, origin_y, id);
+                            if (id >= 0) {
+                                g_hover = id;
+                                draw_buttons();
+                                run_action(id);
+                                usleep(150000);
+                            } else {
+                                bright_hit(origin_x, origin_y);
+                            }
+                        } else if (moved) {
+                            /* 滑动：水平优先 */
+                            int adx = dx < 0 ? -dx : dx;
+                            int ady = dy < 0 ? -dy : dy;
+                            fprintf(stderr, "panel: swipe dx=%d dy=%d\n", dx, dy);
+                            if (adx > ady && adx >= SWIPE_MIN) {
+                                swipe_h((dx > 0) ? 1 : -1);
+                            } else if (ady >= SWIPE_MIN) {
+                                swipe_v((dy > 0) ? 1 : -1);
+                            }
                         } else {
-                            /* 不在按钮上：可能是亮度页的条带或预设 */
-                            bright_hit(press_x, press_y);
+                            fprintf(stderr, "panel: long press at %d,%d\n",
+                                    origin_x, origin_y);
+                            long_press(origin_x, origin_y);
                         }
+
                         g_hover = -1;
                         draw_buttons();
                         down = 0;
                     }
                 } else {
-                    if (cur_slot == 0) { down = 1; press_x = cur_x; press_y = cur_y; }
+                    if (cur_slot == 0) {
+                        down = 1; moved = 0;
+                        origin_x = origin_y = 0;
+                        last_x = last_y = -1;   /* 等 SYN_REPORT 收齐坐标再定 */
+                        t_down = now_ms();
+                    }
                 }
                 break;
             case ABS_MT_POSITION_X:
-                if (cur_slot == 0) {
-                    cur_x = ev.value;
-                    if (down) { press_x = cur_x; }   /* 滑动时更新 */
-                }
+                /* 只更新坐标；起点与位移在 SYN_REPORT 里统一处理，
+                 * 否则 X/Y 事件到达顺序不同会让起点用到上一帧的陈旧值。 */
+                if (cur_slot == 0) cur_x = ev.value;
                 break;
             case ABS_MT_POSITION_Y:
-                if (cur_slot == 0) {
-                    cur_y = ev.value;
-                    if (down) { press_y = cur_y; }
-                }
+                if (cur_slot == 0) cur_y = ev.value;
                 break;
             case ABS_X: cur_x = ev.value; break;
             case ABS_Y: cur_y = ev.value; break;
             }
         } else if (ev.type == EV_KEY && ev.code == BTN_TOUCH) {
             if (ev.value == 1) {
-                down = 1;
-                press_x = cur_x;
-                press_y = cur_y;
-                fprintf(stderr, "panel: down at (%d,%d)\n", cur_x, cur_y);
-            } else if (ev.value == 0) {
-                if (down) {
-                    int id = hit_test(press_x, press_y);
-                    fprintf(stderr, "panel: up at (%d,%d) -> btn %d\n",
-                            press_x, press_y, id);
-                    if (id >= 0) {
-                        g_hover = id;
-                        draw_buttons();
-                        run_action(id);
-                        usleep(150000);
-                    } else {
-                        bright_hit(press_x, press_y);
-                    }
-                    g_hover = -1;
-                    draw_buttons();
-                }
-                down = 0;
+                down = 1; moved = 0;
+                origin_x = origin_y = 0;
+                last_x = -1;            /* 等 SYN_REPORT 收齐坐标再定起点 */
+                t_down = now_ms();
             }
         } else if (ev.type == EV_SYN && ev.code == SYN_REPORT) {
+            /* 一帧事件收齐：此时 cur_x/cur_y 是完整一致的触点坐标 */
+            if (down) {
+                if (last_x < 0) {                 /* 首帧：确定起点 */
+                    origin_x = cur_x; origin_y = cur_y;
+                } else if (dist_xy(cur_x - origin_x, cur_y - origin_y) >= TAP_SLOP) {
+                    moved = 1;
+                }
+                last_x = cur_x; last_y = cur_y;
+            }
             int h = hit_test(cur_x, cur_y);
             if (h != hover) {
                 hover = h;
