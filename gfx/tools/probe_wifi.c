@@ -64,11 +64,32 @@ int main(void) {
     cat("/sys/module/wlan/parameters/wifi_power_on");
     printf("\n");
 
-    printf("=== 固件搜索路径 ===\n");
+    printf("=== 固件（内核请求顺序）===\n");
+    /* gen4m soc2_2x2 profile 在 flavor 为空时的尝试顺序 */
+    exists("/lib/firmware/WIFI_RAM_CODE_soc2_0_3_1.bin");
+    exists("/lib/firmware/WIFI_RAM_CODE_soc2_0_3_1");
+    exists("/lib/firmware/WIFI_RAM_CODE_soc2_0");
     exists("/lib/firmware/WIFI_RAM_CODE_soc2_0.bin");
-    exists("/lib/firmware/WIFI_RAM_CODE_soc2_2.bin");
-    exists("/lib/firmware");
-    exists("/vendor/firmware");
+    printf("  -- 其它 flavor 变体 --\n");
+    exists("/lib/firmware/WIFI_RAM_CODE_soc2_0_3c_1.bin");
+    exists("/lib/firmware/WIFI_RAM_CODE_soc2_0_3d_1.bin");
+    printf("\n");
+
+    printf("=== 固件大小 ===\n");
+    const char *fws[] = {
+        "/lib/firmware/WIFI_RAM_CODE_soc2_0_3_1.bin",
+        "/lib/firmware/WIFI_RAM_CODE_soc2_0_3c_1.bin",
+        "/lib/firmware/WIFI_RAM_CODE_soc2_0_3d_1.bin",
+        NULL
+    };
+    for (int i = 0; fws[i]; i++) {
+        FILE *f = fopen(fws[i], "rb");
+        if (!f) { printf("  %-46s <无>\n", fws[i]); continue; }
+        fseek(f, 0, SEEK_END);
+        long sz = ftell(f);
+        fclose(f);
+        printf("  %-46s %ld bytes\n", fws[i], sz);
+    }
     printf("\n");
 
     printf("=== 内核是否编入 WiFi ===\n");

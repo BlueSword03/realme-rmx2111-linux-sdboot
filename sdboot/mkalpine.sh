@@ -73,10 +73,27 @@ install_gui() {
     done
     ok "3 个脚本 -> /sbin"
 
-    # WiFi 固件落点：内核 request_firmware() 会在 /lib/firmware 下找
-    # WIFI_RAM_CODE_soc2_0.bin / _soc2_2.bin。固件目前未取得（见 README 已知问题），
-    # 这里只建目录，用户自行放入即可，不需要重新构建镜像。
+    # WiFi 固件：内核 request_firmware() 在 /lib/firmware 下查找。
+    # gen4m 的 soc2_2x2 profile 会按以下顺序尝试（flavor 为空时，见
+    # chips/soc2_2x2/soc2_2x2.c 的 soc2_2x2ConstructFirmwarePrio）：
+    #   WIFI_RAM_CODE_soc2_0_3_1.bin  ->  无扩展名  ->  原名  ->  原名.bin
+    # 本机 DTB 的 mediatek,wifi 节点没有 flavor_bin 属性，所以 flavor 为空；
+    # 而 Android vendor 里只有 _3c_1 / _3d_1 两个 flavor 变体，
+    # 因此这里把它们连同别名一起放进镜像（别名是硬链接，不占额外空间）。
     mkdir -p "$RFS/lib/firmware"
+    if [[ -d "$REPO/gfx/firmware" ]]; then
+        local fwcnt=0
+        for fw in "$REPO"/gfx/firmware/WIFI_RAM_CODE_*; do
+            [[ -f "$fw" ]] || continue
+            install -m 0644 "$fw" "$RFS/lib/firmware/$(basename "$fw")"
+            fwcnt=$((fwcnt+1))
+        done
+        if [[ $fwcnt -gt 0 ]]; then
+            ok "$fwcnt 个 WiFi 固件 -> /lib/firmware"
+        fi
+    else
+        err "缺少 gfx/firmware/（WiFi 固件，驱动将无法加载）"
+    fi
 
     # TTF 字体：kms-display 的 ttext 命令按 /usr/share/fonts/DejaVuSans.ttf 加载。
     # 缺失时程序会退回 8x8 点阵并打印提示，不会白屏。

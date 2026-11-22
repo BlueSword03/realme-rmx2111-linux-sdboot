@@ -39,3 +39,8 @@ __pycache__/
 gfx/tools/ttf_preview
 gfx/tools/*.ppm
 gfx/tools/*.png
+
+# ---- WiFi 固件：厂商二进制，体积大且版权归 MTK，不入库 ----
+# 本地保留在 gfx/firmware/，mkalpine.sh 会装入 /lib/firmware
+gfx/firmware/*.bin
+gfx/firmware/WIFI_RAM_CODE_*
