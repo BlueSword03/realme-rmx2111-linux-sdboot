@@ -105,6 +105,7 @@ static struct btn g_btns[] = {
 static int g_hover = -1;
 static int g_run = 1;
 static int g_page_bright;      /* 1 = 当前显示亮度页，用于条带命中 */
+static int g_dragging;         /* 1 = 正在拖动亮度条 */
 
 static void tx_flush_page(void) {}   /* 占位：v1 为逐条发送，无需批量提交 */
 
@@ -456,13 +457,45 @@ static void draw_bright(void) {
 }
 
 /* 亮度页内的条带命中；返回 1 表示已处理 */
+/* 判断 (x,y) 是否落在亮度轨上 */
+static int on_bright_bar(int x, int y) {
+    return (y >= BRI_BAR_Y && y < BRI_BAR_Y + BRI_BAR_H &&
+            x >= INNER_X && x < INNER_R);
+}
+
+/* 把轨上的 x 换算成亮度值 */
+static int bright_x_to_value(int x) {
+    int v = (int)((long long)(x - INNER_X) * BL_MAX / INNER_W);
+    if (v < 1) v = 1;
+    if (v > BL_MAX) v = BL_MAX;
+    return v;
+}
+
+/* 只重绘亮度轨 + 当前值文字，不重绘整页。
+ * 拖动时每帧都会调用，整页重绘在 SD 卡上会明显卡顿。 */
+static void redraw_bar_only(void) {
+    /* 轨道底 */
+    cmd_rect(INNER_X, BRI_BAR_Y, INNER_W, BRI_BAR_H, C_BTN_BD);
+    int fill = (int)((long long)INNER_W * g_bright / BL_MAX);
+    if (fill > 0) cmd_rect(INNER_X, BRI_BAR_Y, fill, BRI_BAR_H, C_GREEN);
+    cmd_frame(INNER_X, BRI_BAR_Y, INNER_W, BRI_BAR_H, 3, C_WHITE);
+
+    /* 当前值文字：先清掉原位置再写，避免长数字残留。
+     * 底色必须用页面底色 C_BG，用 C_BTN_BG 会在屏幕上留下深灰色块。 */
+    int sc = 4;
+    int lh = 8 * sc;
+    cmd_rect(INNER_X, BRI_VALUE_Y, INNER_W, lh + 8, C_BG);
+    char buf[64];
+    snprintf(buf, sizeof(buf), "Current  %d / %d", g_bright, BL_MAX);
+    cmd_text(INNER_X, BRI_VALUE_Y, sc, buf, C_WHITE);
+}
+
+/* 抬手时的命中：轨道或预设按钮 */
 static int bright_hit(int x, int y) {
     if (!g_page_bright) return 0;
 
-    if (y >= BRI_BAR_Y && y < BRI_BAR_Y + BRI_BAR_H &&
-        x >= INNER_X && x < INNER_R) {
-        int v = (int)((long long)(x - INNER_X) * BL_MAX / INNER_W);
-        set_bright(v);
+    if (on_bright_bar(x, y)) {
+        set_bright(bright_x_to_value(x));
         draw_bright();
         return 1;
     }
@@ -480,6 +513,31 @@ static int bright_hit(int x, int y) {
     }
     return 0;
 }
+
+/* 拖动中：按下点落在轨道上就开始跟踪，之后每次移动都更新亮度。
+ * 只重绘轨道，不整页重绘。 */
+static void bright_drag_start(int x) {
+    if (!g_page_bright) return;
+    g_dragging = 1;
+    g_bright = bright_x_to_value(x);
+    char b[64];
+    snprintf(b, sizeof(b), "bright %d", g_bright);
+    send_cmd(b);
+    redraw_bar_only();
+}
+
+static void bright_drag_move(int x) {
+    if (!g_dragging) return;
+    int v = bright_x_to_value(x);
+    if (v == g_bright) return;        /* 没变化就不重绘 */
+    g_bright = v;
+    char b[64];
+    snprintf(b, sizeof(b), "bright %d", g_bright);
+    send_cmd(b);
+    redraw_bar_only();
+}
+
+static void bright_drag_end(void) { g_dragging = 0; }
 
 /* ---- 电池页 ----
  * 数据源：/sys/class/power_supply/battery/ 与 .../usb/ 下的属性文件。
@@ -683,6 +741,7 @@ static void long_press(int x, int y) {
 
 static void run_action(int id) {
     g_page_bright = 0;              /* 先关掉，避免旧页面的条带误命中 */
+    g_dragging = 0;                 /* 切页时结束任何进行中的拖动 */
     /* 点击按钮时同步页序位置，滑动才会从当前页继发 */
     for (int i = 0; i < NPAGES; i++) {
         if (g_page_order[i] == id) { g_page_pos = i; break; }
@@ -795,7 +854,10 @@ int main(void) {
                         long long held = now_ms() - t_down;
                         int dx = last_x - origin_x, dy = last_y - origin_y;
 
-                        if (!moved && held < LONGPRESS_MS) {
+                        if (g_dragging) {
+                            /* 拖动结束：亮度已经实时更新过，这里不再重复处理 */
+                            bright_drag_end();
+                        } else if (!moved && held < LONGPRESS_MS) {
                             /* 点击：用按下点做命中，而不是抬起点 */
                             int id = hit_test(origin_x, origin_y);
                             fprintf(stderr, "panel: tap %d,%d -> btn %d\n",
@@ -860,10 +922,14 @@ int main(void) {
             if (down) {
                 if (last_x < 0) {                 /* 首帧：确定起点 */
                     origin_x = cur_x; origin_y = cur_y;
+                    /* 起点落在亮度轨上：进入拖动模式，之后跟随手指 */
+                    if (g_page_bright && on_bright_bar(cur_x, cur_y))
+                        bright_drag_start(cur_x);
                 } else if (dist_xy(cur_x - origin_x, cur_y - origin_y) >= TAP_SLOP) {
                     moved = 1;
                 }
                 last_x = cur_x; last_y = cur_y;
+                if (g_dragging) bright_drag_move(cur_x);
             }
             int h = hit_test(cur_x, cur_y);
             if (h != hover) {

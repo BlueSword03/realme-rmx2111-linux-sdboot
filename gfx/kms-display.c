@@ -398,14 +398,18 @@ static void handle_cmd(const char *cmd) {
         if (sscanf(cmd, "line %d %d %d %d %x", &x, &y, &w, &h, &col) == 5)
             fill_rect(x, y, w, h, col | 0xFF000000u);
     } else if (strcmp(op, "ttext") == 0) {
-        /* ttext X Y PIXELSIZE [COLOR] TEXT   —— TTF 渲染 */
+        /* ttext X Y PIXELSIZE [COLOR] TEXT
+         *
+         * 三个数值参数 + 可选颜色 + 文本，共 4 个 token 槽位。
+         * 曾经只切 3 个 token 却用 tok[2] 判断颜色，于是 PIXELSIZE
+         * 被当成颜色、文本起点也跟着错位，屏幕上只剩数字。 */
         char buf[512];
         snprintf(buf, sizeof(buf), "%s", cmd);
         char *p = buf + 5;
-        int v[3] = {0};
-        char *tok[3] = {0};
+        int v[4] = {0};
+        char *tok[4] = {0};
         int tk = 0;
-        for (; tk < 3; tk++) {
+        for (; tk < 4; tk++) {
             while (*p == ' ') p++;
             if (!*p) break;
             tok[tk] = p;
@@ -413,12 +417,12 @@ static void handle_cmd(const char *cmd) {
             if (!e) { v[tk] = -1; break; }
             *e = 0;
             p = e + 1;
-            v[tk] = atoi(tok[tk]);
+            if (tk < 3) v[tk] = atoi(tok[tk]);   /* 第 4 个是颜色或文本，不做 atoi */
         }
         int has_color = 0;
         unsigned int col = 0xFFFFFF;
-        if (tk >= 3 && tok[2]) {
-            const char *t = tok[2];
+        if (tok[3]) {                            /* 颜色只可能在 tok[3] */
+            const char *t = tok[3];
             int hexlen = 0, hexok = 1;
             for (const char *q = t; *q; q++) {
                 if ((*q>='0'&&*q<='9')||(*q>='a'&&*q<='f')||(*q>='A'&&*q<='F')) hexlen++;
@@ -430,7 +434,7 @@ static void handle_cmd(const char *cmd) {
             }
         }
         char *text = p;
-        if (!has_color && tk >= 3 && tok[2]) text = tok[2];
+        if (!has_color && tok[3]) text = tok[3];  /* 第 4 个不是颜色，它就是文本开头 */
         while (*text == ' ') text++;
         if (v[0] >= 0 && v[1] >= 0 && v[2] > 0 && g_ttf)
             draw_text_ttf(v[0], v[1], text, col | 0xFF000000u, v[2]);
