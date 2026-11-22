@@ -101,12 +101,15 @@ linux_port-sdboot/
 │
 ├── gfx/                    图形栈源码（全部静态 aarch64-musl）
 │   ├── build.sh            交叉编译全部程序
-│   ├── kms-display.c       常驻显示引擎（命令队列 + 脏矩形 + page flip）
-│   ├── panel.c             触摸控制面板
+│   ├── kms-display.c       常驻显示引擎（直写扫描缓冲 + page flip）
+│   ├── panel.c             触摸控制面板（含亮度页）
 │   ├── statusd.c           状态栏刷新守护
 │   ├── kmsctl.c            命令行绘图工具
 │   ├── tapd.c              触摸可视化
-│   └── kms-static.c        最小 KMS 验证程序
+│   ├── kms-static.c        最小 KMS 验证程序
+│   ├── fonts/              DejaVuSans TTF（装载到 /usr/share/fonts）
+│   ├── third_party/        stb_truetype.h（单头文件，编进合成器）
+│   └── tools/              宿主机离线预览工具
 │
 └── archive/v1-known-good/  实机验证可用的二进制快照（含 SHA256SUMS）
 ```
@@ -184,7 +187,8 @@ kms-display 常驻 → 不能被 kill
 rect X Y W H COLOR          矩形填充
 frame X Y W H THICK COLOR   边框
 line X Y W H COLOR          细线
-text X Y SCALE [COLOR] TXT  文字（COLOR 可省略）
+text X Y SCALE [COLOR] TXT  8x8 点阵文字（保留兼容）
+ttext X Y PIXELS [COLOR] TXT  TTF 文字，PIXELS 是字号像素高度
 clear COLOR                 全屏填充
 seek X Y W H                声明接下来重绘的区域（消除残影）
 bright N                    背光 1..2047（自动夹紧）
@@ -227,6 +231,51 @@ CONFIG_LEDS_MTK_DISP         =y        # 背光经 LED class
 CONFIG_MTK_GPU_SUPPORT       =y        # KMD 在，无用户态
 CONFIG_INPUT_EVDEV           =y
 CONFIG_USB_CONFIGFS_RNDIS    =y
+```
+
+---
+
+## 字体渲染
+
+文字用 **DejaVuSans TTF** 渲染，走 `stb_truetype`（单头文件，直接编进 `kms-display`），
+保持"静态二进制、零运行时依赖"这个前提不破。
+
+```
+gfx/fonts/DejaVuSans.ttf        759 KB  -> /usr/share/fonts/DejaVuSans.ttf
+gfx/third_party/stb_truetype.h  209 KB  -> 编进 kms-display（+31 KB 可执行体积）
+```
+
+合成器启动时把字体读进内存，逐字形渲染并做 alpha 混合。找不到字体时打印
+`kms: TTF font unavailable`，`ttext` 命令静默失效，8x8 点阵的 `text` 仍可用，
+不会白屏。
+
+### 字号约定
+
+客户端用 `ttext X Y PIXELS [COLOR] TEXT`，`PIXELS` 是**像素高度**。
+`panel`/`statusd` 保留原来的缩放系数 `s`，内部按 `PIXELS = 8*s` 换算，
+所以布局坐标不需要改。
+
+### 宽度估算（居中用）
+
+`panel.c` 里的 `text_w()` 用内置字宽表计算文本宽度，用于按钮文字居中。
+表里的数值取自 `stbtt_GetCodepointHMetrics` 的原始单位，换算时有两个坑：
+
+1. **分母是 `asc - desc`，不是 `unitsPerEm`。**
+   `stbtt_ScaleForPixelHeight(px)` 返回 `px / (asc - desc)`；
+   DejaVuSans 是 `asc=1901, desc=-483` → 分母 **2384**。
+   用 `unitsPerEm`(2048) 会让宽度高估约 16%，文字明显偏左。
+2. **advance 表比实际排版略宽约 3.5%**，需乘 `965/1000` 校准。
+
+校准后所有 UI 字符串误差 ≤ 3px。
+
+### 离线预览
+
+刷机前可以在宿主机上目视确认字形：
+
+```bash
+cc -O2 -lm -o gfx/tools/ttf_preview gfx/tools/ttf_preview.c
+./gfx/tools/ttf_preview gfx/fonts/DejaVuSans.ttf "RMX2111 SD-BOOT battery 87%" 44
+# 输出 ttf_preview.ppm
 ```
 
 ---

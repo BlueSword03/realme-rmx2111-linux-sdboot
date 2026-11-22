@@ -31,3 +31,11 @@ __pycache__/
 # ---- 敏感：设备备份镜像绝不入库 ----
 *.img
 !sdboot/build/.gitkeep
+
+# ---- 字体与第三方（体积较大，但需要入库以保证可复现）----
+# gfx/third_party/stb_truetype.h 与 gfx/fonts/*.ttf 有意入库
+
+# ---- 预览工具的产物 ----
+gfx/tools/ttf_preview
+gfx/tools/*.ppm
+gfx/tools/*.png

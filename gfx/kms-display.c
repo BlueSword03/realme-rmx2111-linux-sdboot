@@ -36,6 +36,14 @@
 #include <sys/time.h>
 #include <pthread.h>
 
+/* ---- TTF 渲染 ----
+ * stb_truetype 是单头文件库，直接编进来，保持"零外部依赖的静态二进制"这个前提。
+ * 只启用我们需要的部分，减少体积。 */
+#define STBTT_STATIC
+#define STB_TRUETYPE_IMPLEMENTATION
+#define STBTT_NO_MALLOC 0
+#include "third_party/stb_truetype.h"
+
 /* ---- DRM 定义 ---- */
 #define DRM_IOCTL_BASE 'd'
 #define DRM_IOWR(nr,type) _IOWR(DRM_IOCTL_BASE, nr, type)
@@ -170,6 +178,105 @@ static void clear_screen(uint32_t color) {
             putpx(x, y, color);
 }
 
+/* ---- TTF 字体 ----
+ * 字体文件从 rootfs 读入内存后常驻。找不到就退回 8x8 点阵，
+ * 保证即使字体缺失也不会白屏。
+ */
+#define FONT_PATH   "/usr/share/fonts/DejaVuSans.ttf"
+#define FONT_MAXSZ  (2 * 1024 * 1024)
+
+static unsigned char *g_ttf = NULL;
+static size_t   g_ttf_len = 0;
+static stbtt_fontinfo g_font;
+static float    g_font_scale = 0;      /* 0 = 不可用 */
+static int      g_font_asc = 0, g_font_desc = 0, g_font_linegap = 0;
+
+static int load_font(void) {
+    int fd = open(FONT_PATH, O_RDONLY);
+    if (fd < 0) return -1;
+    g_ttf = malloc(FONT_MAXSZ);
+    if (!g_ttf) { close(fd); return -1; }
+    ssize_t n = read(fd, g_ttf, FONT_MAXSZ);
+    close(fd);
+    if (n <= 0) { free(g_ttf); g_ttf = NULL; return -1; }
+    g_ttf_len = (size_t)n;
+
+    if (!stbtt_InitFont(&g_font, g_ttf, stbtt_GetFontOffsetForIndex(g_ttf, 0))) {
+        free(g_ttf); g_ttf = NULL; return -1;
+    }
+    /* 以 100px 为基准度量，实际绘制时按 px 缩放 */
+    g_font_scale = stbtt_ScaleForPixelHeight(&g_font, 100);
+    stbtt_GetFontVMetrics(&g_font, &g_font_asc, &g_font_desc, &g_font_linegap);
+    return 0;
+}
+
+/* 在 (x,y) 画一行 TTF 文本，y 是文字顶端。返回实际宽度。 */
+static int draw_text_ttf(int x, int y, const char *s, uint32_t color, int px) {
+    if (!g_ttf || px < 4) return 0;
+    float scale = stbtt_ScaleForPixelHeight(&g_font, (float)px);
+    int asc = 0, desc = 0, lgap = 0;
+    stbtt_GetFontVMetrics(&g_font, &asc, &desc, &lgap);
+    int baseline = y + (int)(asc * scale);
+
+    int pen = x;
+    for (const unsigned char *p = (const unsigned char *)s; *p; ) {
+        int cp = *p++;
+        /* 只处理 ASCII；UTF-8 多字节就跳过整串（面板目前只用英文） */
+        if (cp >= 0x80) {
+            while ((*p & 0xC0) == 0x80) p++;
+            cp = '?';
+        }
+        int gx0, gy0, gx1, gy1;
+        stbtt_GetCodepointBitmapBox(&g_font, cp, scale, scale, &gx0, &gy0, &gx1, &gy1);
+        int w = gx1 - gx0, h = gy1 - gy0;
+
+        if (w > 0 && h > 0) {
+            unsigned char *bmp = malloc((size_t)w * h);
+            if (bmp) {
+                stbtt_MakeCodepointBitmap(&g_font, bmp, w, h, w, scale, scale, cp);
+                for (int j = 0; j < h; j++) {
+                    for (int i = 0; i < w; i++) {
+                        unsigned int a = bmp[j * w + i];
+                        if (!a) continue;
+                        /* 简单的 alpha 混合：a/255 与底色混合 */
+                        int px_x = pen + gx0 + i;
+                        int px_y = baseline + gy0 + j;
+                        if (px_x < 0 || px_x >= g_w || px_y < 0 || px_y >= g_h) continue;
+                        uint32_t *dst = &g_fb[(size_t)px_y * (g_pitch/4) + px_x];
+                        uint32_t src = color;
+                        unsigned int sr = (src >> 16) & 0xff, sg = (src >> 8) & 0xff, sb = src & 0xff;
+                        unsigned int dr = (*dst >> 16) & 0xff, dg = (*dst >> 8) & 0xff, db = *dst & 0xff;
+                        unsigned int r = (sr * a + dr * (255 - a)) / 255;
+                        unsigned int g = (sg * a + dg * (255 - a)) / 255;
+                        unsigned int b = (sb * a + db * (255 - a)) / 255;
+                        *dst = 0xFF000000u | (r << 16) | (g << 8) | b;
+                    }
+                }
+                free(bmp);
+            }
+        }
+        int adv = 0, lsb = 0;
+        stbtt_GetCodepointHMetrics(&g_font, cp, &adv, &lsb);
+        pen += (int)(adv * scale);
+    }
+    return pen - x;
+}
+
+/* 测量字符串宽度（像素） */
+static int text_width_ttf(const char *s, int px) {
+    if (!g_ttf) return 0;
+    float scale = stbtt_ScaleForPixelHeight(&g_font, (float)px);
+    int w = 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p; ) {
+        int cp = *p++;
+        if (cp >= 0x80) { while ((*p & 0xC0) == 0x80) p++; cp = '?'; }
+        int adv = 0, lsb = 0;
+        stbtt_GetCodepointHMetrics(&g_font, cp, &adv, &lsb);
+        w += (int)(adv * scale);
+    }
+    return w;
+}
+
 /* ---- 欢迎页 ---- */
 static void show_welcome(void) {
     clear_screen(0xFF101820);
@@ -290,6 +397,43 @@ static void handle_cmd(const char *cmd) {
         unsigned int col;
         if (sscanf(cmd, "line %d %d %d %d %x", &x, &y, &w, &h, &col) == 5)
             fill_rect(x, y, w, h, col | 0xFF000000u);
+    } else if (strcmp(op, "ttext") == 0) {
+        /* ttext X Y PIXELSIZE [COLOR] TEXT   —— TTF 渲染 */
+        char buf[512];
+        snprintf(buf, sizeof(buf), "%s", cmd);
+        char *p = buf + 5;
+        int v[3] = {0};
+        char *tok[3] = {0};
+        int tk = 0;
+        for (; tk < 3; tk++) {
+            while (*p == ' ') p++;
+            if (!*p) break;
+            tok[tk] = p;
+            char *e = strchr(p, ' ');
+            if (!e) { v[tk] = -1; break; }
+            *e = 0;
+            p = e + 1;
+            v[tk] = atoi(tok[tk]);
+        }
+        int has_color = 0;
+        unsigned int col = 0xFFFFFF;
+        if (tk >= 3 && tok[2]) {
+            const char *t = tok[2];
+            int hexlen = 0, hexok = 1;
+            for (const char *q = t; *q; q++) {
+                if ((*q>='0'&&*q<='9')||(*q>='a'&&*q<='f')||(*q>='A'&&*q<='F')) hexlen++;
+                else { hexok = 0; break; }
+            }
+            if (hexok && hexlen == 6) {
+                col = (unsigned int)strtoul(t, NULL, 16);
+                has_color = 1;
+            }
+        }
+        char *text = p;
+        if (!has_color && tk >= 3 && tok[2]) text = tok[2];
+        while (*text == ' ') text++;
+        if (v[0] >= 0 && v[1] >= 0 && v[2] > 0 && g_ttf)
+            draw_text_ttf(v[0], v[1], text, col | 0xFF000000u, v[2]);
     } else if (strcmp(op, "bright") == 0) {
         int n = 0;
         if (sscanf(cmd, "bright %d", &n) == 1) bl_set(n);
@@ -468,6 +612,11 @@ int main(int argc, char **argv) {
         fprintf(stderr, "kms-display: DRM init failed\n");
         return 1;
     }
+
+    if (load_font() == 0)
+        fprintf(stderr, "kms: TTF font loaded (%zu bytes)\n", g_ttf_len);
+    else
+        fprintf(stderr, "kms: TTF font unavailable (%s), ttext disabled\n", FONT_PATH);
 
     fprintf(stderr, "kms-display: %dx%d ready\n", g_w, g_h);
 

@@ -58,8 +58,9 @@ static void rect(int x,int y,int w,int h,unsigned int c){
 static void frame(int x,int y,int w,int h,int t,unsigned int c){
     char b[128]; snprintf(b,sizeof(b),"frame %d %d %d %d %d %06X",x,y,w,h,t,c&0xFFFFFF); send_cmd(b);
 }
+/* TTF 文字：s 表示 8*s 像素高，与原 8x8 点阵布局兼容 */
 static void text(int x,int y,int s,const char *t,unsigned int c){
-    char b[320]; snprintf(b,sizeof(b),"text %d %d %d %06X %s",x,y,s,c&0xFFFFFF,t); send_cmd(b);
+    char b[320]; snprintf(b,sizeof(b),"ttext %d %d %d %06X %s",x,y,s*8,c&0xFFFFFF,t); send_cmd(b);
 }
 
 /* ---- 采集 ---- */

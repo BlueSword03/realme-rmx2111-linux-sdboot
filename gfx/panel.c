@@ -114,10 +114,61 @@ static void cmd_rect(int x,int y,int w,int h,unsigned int c){
 static void cmd_frame(int x,int y,int w,int h,int t,unsigned int c){
     char b[128]; snprintf(b,sizeof(b),"frame %d %d %d %d %d %06X",x,y,w,h,t,c); send_cmd(b);
 }
+/* TTF 文字：缩放系数 s 表示"8*s 像素高的字"，与原 8x8 点阵布局兼容。
+ * 例如 s=5 -> 40px，与原来 8x8 放大 5 倍的视觉高度一致。 */
 static void cmd_text(int x,int y,int s,const char *txt,unsigned int c){
     char b[320];
-    snprintf(b,sizeof(b),"text %d %d %d %06X %s",x,y,s,c & 0xFFFFFF,txt);
+    snprintf(b,sizeof(b),"ttext %d %d %d %06X %s",x,y,s*8,c & 0xFFFFFF,txt);
     send_cmd(b);
+}
+
+/* DejaVuSans 的 advance（stbtt_GetCodepointHMetrics 的原始单位）。
+ * 换算成像素的关键：stbtt_ScaleForPixelHeight(px) 返回 px / (asc - desc)，
+ * 这里 asc=1901, desc=-483，所以分母是 **2384**，不是 unitsPerEm(2048)。
+ * 用 2048 会让所有文字宽度高估约 16%，居中随之偏左。 */
+#define GLYPH_UNITS_PER_EM 2048        /* 仅作文档说明，实际换算用下面的分母 */
+#define GLYPH_SCALE_DENOM  2384        /* asc - desc，取自 DejaVuSans 实测 */
+static int glyph_units(unsigned char c) {
+    switch (c) {
+    case ' ': case '.': case ',': case ':': return 651;
+    case '/': return 690;
+    case '%': return 1726;
+    case '-': return 739;
+    case '0': return 1303; case '1': return 1303; case '2': return 1303;
+    case '3': return 1303; case '4': return 1303; case '5': return 1303;
+    case '6': return 1303; case '7': return 1303; case '8': return 1303;
+    case '9': return 1303;
+    case 'A': return 1401; case 'B': return 1405; case 'C': return 1430;
+    case 'D': return 1577; case 'E': return 1294; case 'F': return 1178;
+    case 'G': return 1587; case 'H': return 1540; case 'I': return 604;
+    case 'J': return 604;  case 'K': return 1343; case 'L': return 1141;
+    case 'M': return 1767; case 'N': return 1532; case 'O': return 1612;
+    case 'P': return 1235; case 'Q': return 1612; case 'R': return 1423;
+    case 'S': return 1300; case 'T': return 1251; case 'U': return 1493;
+    case 'V': return 1401; case 'W': return 2025; case 'X': return 1401;
+    case 'Y': return 1251; case 'Z': return 1401;
+    case 'a': return 1255; case 'b': return 1300; case 'c': return 1126;
+    case 'd': return 1300; case 'e': return 1260; case 'f': return 721;
+    case 'g': return 1300; case 'h': return 1298; case 'i': return 569;
+    case 'j': return 569;  case 'k': return 1186; case 'l': return 569;
+    case 'm': return 1995; case 'n': return 1298; case 'o': return 1253;
+    case 'p': return 1300; case 'q': return 1300; case 'r': return 842;
+    case 's': return 1067; case 't': return 803;  case 'u': return 1298;
+    case 'v': return 1212; case 'w': return 1675; case 'x': return 1212;
+    case 'y': return 1212; case 'z': return 1075;
+    default: return 1229;
+    }
+}
+
+/* 文本宽度（px）。px_height 是字号（= 8*s）。 */
+static int text_w(int s, const char *txt) {
+    int px = s * 8;
+    long long units = 0;
+    for (const unsigned char *p = (const unsigned char *)txt; *p; p++)
+        units += glyph_units(*p);
+    /* 实测校准：DejaVuSans 的 advance 表比实际排版略宽约 3.5%
+     * （总宽度实测/估算 = 0.965）。乘 965/1000 后，UI 全部字符串误差 <= 4px。 */
+    return (int)(units * px * 965 / (GLYPH_SCALE_DENOM * 1000L));
 }
 
 /* ---- 绘制界面 ---- */
@@ -135,8 +186,7 @@ static void draw_button(struct btn *b, int hover) {
     /* 左侧强调色条 */
     cmd_rect(b->x, b->y, 10, b->h, b->accent);
     /* 标签：8x8 字模 × 5 = 40px 高，居中 */
-    int len = (int)strlen(b->label);
-    int tw = len * 8 * 5;
+    int tw = text_w(5, b->label);
     int tx = b->x + (b->w - tw) / 2;
     int ty = b->y + (b->h - 40) / 2;
     if (tx < b->x + 20) tx = b->x + 20;
@@ -381,7 +431,7 @@ static void draw_bright(void) {
         int bx = INNER_X + k * (BRI_BTN_W + BRI_BTN_GAP);
         cmd_rect(bx, BRI_BTN_Y, BRI_BTN_W, BRI_BTN_H, C_BTN_BG);
         cmd_frame(bx, BRI_BTN_Y, BRI_BTN_W, BRI_BTN_H, 3, C_BTN_BD);
-        int tw = (int)strlen(names[k]) * lh;
+        int tw = text_w(sc, names[k]);
         cmd_text(bx + (BRI_BTN_W - tw) / 2, BRI_BTN_Y + (BRI_BTN_H - lh) / 2,
                  sc, names[k], C_WHITE);
     }

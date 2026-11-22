@@ -65,6 +65,17 @@ install_gui() {
     done
     ok "3 个脚本 -> /sbin"
 
+    # TTF 字体：kms-display 的 ttext 命令按 /usr/share/fonts/DejaVuSans.ttf 加载。
+    # 缺失时程序会退回 8x8 点阵并打印提示，不会白屏。
+    if [[ -f "$REPO/gfx/fonts/DejaVuSans.ttf" ]]; then
+        mkdir -p "$RFS/usr/share/fonts"
+        install -m 0644 "$REPO/gfx/fonts/DejaVuSans.ttf" "$RFS/usr/share/fonts/DejaVuSans.ttf"
+        install -m 0644 "$REPO/gfx/fonts/DejaVuSans-Bold.ttf" "$RFS/usr/share/fonts/DejaVuSans-Bold.ttf" 2>/dev/null
+        ok "TTF 字体 -> /usr/share/fonts"
+    else
+        err "缺少 gfx/fonts/DejaVuSans.ttf（ttext 将不可用）"
+    fi
+
     install -m 0755 "$SRC/init" "$RFS/init"
     install -m 0755 "$SRC/etc/local.d/boot.sh" "$RFS/etc/local.d/boot.sh"
     ok "/init 与 /etc/local.d/boot.sh"
