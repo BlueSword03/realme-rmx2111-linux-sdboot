@@ -7,6 +7,12 @@
  * 铁律：接管 CRTC 后绝不 RMFB / DESTROY_DUMB / SETCRTC(fb_id=0)。
  *       退出即意味着屏幕变黑，只能整机重启恢复。
  *
+ * 命令（一行一条）：
+ *   rect X Y W H COLOR / frame X Y W H THICK COLOR / line X Y W H COLOR
+ *   text X Y SCALE [COLOR] TEXT / clear COLOR / fill COLOR
+ *   bright N            背光 1..2047（超出范围自动夹紧）
+ *   quit                仅调试，退出后黑屏
+ *
  * 用法：
  *   kms-display             前台运行
  *   kms-display --daemon    后台运行，打印 pid
@@ -69,6 +75,13 @@ struct drm_mode_fb_cmd {
 #define DRM_IOCTL_MODE_CREATE_DUMB   DRM_IOWR(0xB2, struct drm_mode_create_dumb)
 #define DRM_IOCTL_MODE_MAP_DUMB      DRM_IOWR(0xB3, struct drm_mode_map_dumb)
 #define DRM_IOCTL_MODE_DESTROY_DUMB  DRM_IOWR(0xB4, struct drm_mode_destroy_dumb)
+
+/* ---- 背光 ----
+ * MTK 走 LED 子系统，节点不是标准 /sys/class/backlight/。
+ * 实测上限 2047：写入 2048..4095 不报错但亮度不再变化，所以要夹紧。 */
+#define BL_PATH     "/sys/class/leds/lcd-backlight/brightness"
+#define BL_MAX      2047
+#define BL_MIN      1
 
 /* ---- 状态 ---- */
 static int   g_fd = -1;
@@ -180,6 +193,25 @@ static void show_welcome(void) {
     draw_text(60, 760, "Press keys on serial", 0xFF78909C, 3);
 }
 
+/* ---- 背光写入 ---- */
+static void bl_set(int v) {
+    if (v < BL_MIN) v = BL_MIN;
+    if (v > BL_MAX) v = BL_MAX;
+    int fd = open(BL_PATH, O_WRONLY);
+    if (fd < 0) {
+        fprintf(stderr, "kms: bright: cannot open %s (%s)\n", BL_PATH, strerror(errno));
+        return;
+    }
+    char b[16];
+    int n = snprintf(b, sizeof(b), "%d", v);
+    if (write(fd, b, n) != n) {
+        fprintf(stderr, "kms: bright: write failed (%s)\n", strerror(errno));
+        close(fd);
+        return;
+    }
+    close(fd);
+}
+
 /* ---- 命令处理（同步绘制，立即生效）---- */
 static void handle_cmd(const char *cmd) {
     char op[32] = {0};
@@ -258,8 +290,15 @@ static void handle_cmd(const char *cmd) {
         unsigned int col;
         if (sscanf(cmd, "line %d %d %d %d %x", &x, &y, &w, &h, &col) == 5)
             fill_rect(x, y, w, h, col | 0xFF000000u);
+    } else if (strcmp(op, "bright") == 0) {
+        int n = 0;
+        if (sscanf(cmd, "bright %d", &n) == 1) bl_set(n);
     } else if (strcmp(op, "quit") == 0) {
         g_running = 0;
+    } else {
+        /* 未知命令必须可见：v1 曾因静默丢弃 "bright" 让亮度功能完全无效，
+         * 而面板日志和触摸日志都显示一切正常。 */
+        fprintf(stderr, "kms: unknown cmd '%s'\n", op);
     }
 }
 
@@ -416,6 +455,10 @@ fail:
 static void sig_handler(int sig) { (void)sig; g_running = 0; }
 
 int main(int argc, char **argv) {
+    /* stderr 被 start-gui 重定向到文件时默认全缓冲，日志会滞后数秒，
+     * 排查时容易误判成"命令没到"。改成行缓冲，日志实时可见。 */
+    setvbuf(stderr, NULL, _IOLBF, 0);
+
     int daemon = (argc > 1 && strcmp(argv[1], "--daemon") == 0);
 
     signal(SIGTERM, sig_handler);

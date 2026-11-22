@@ -27,21 +27,51 @@ realme V5（RMX2111 / MT6853 / 天玑720）的 **SD 卡启动 Linux** 工具链�
 
 **图形栈目前停在 v1**（`archive/v1-known-good/`）：panel 六按钮 + 状态栏正常，**没有亮度调节**。
 
-#### v1 是当前可信基线
+#### v1 是可信基线，亮度是在其之上的第一个扩展
 
-`gfx/*.c` 已还原为 v1 源码，与 `archive/v1-known-good/` 的验证关系如下：
+`gfx/*.c` 已还原为 v1 源码，并在其上增加了亮度功能。与 `archive/v1-known-good/` 的关系：
 
-| 程序 | 从源码重编译 vs 归档二进制 |
-|---|---|
-| `panel` | 字节完全相同 ✅ |
-| `statusd` | 字节完全相同 ✅ |
-| `kmsctl` | 字节完全相同 ✅ |
-| `tapd` | 字节完全相同 ✅ |
-| `kms-display` | 大小差 96 B（指令调度差异，调用图完全一致）🟡 |
+| 程序 | 与归档二进制对比 | 说明 |
+|---|---|---|
+| `panel` | 已扩展 | 新增亮度页（`ABOUT` → `DISPLAY`） |
+| `kms-display` | 已扩展 | 新增 `bright` 命令、未知命令日志、stderr 行缓冲 |
+| `statusd` | 字节完全相同 ✅ | 未受影响 |
+| `kmsctl` | 字节完全相同 ✅ | 未受影响 |
+| `tapd` | 字节完全相同 ✅ | 未受影响 |
 
-`gfx/dist/` 中的二进制直接取自归档，SHA256 与 `SHA256SUMS` 一致。
 还原过程中修正了若干偏离 v1 的真实功能差异（`text` 无颜色时的 token 解析、
 两段式 `GETRESOURCES`、connector 选择规则、SETCRTC 失败路径的 `munmap`/`RMFB`）。
+
+**归档目录只保存 v1 原始二进制**，用于验证"未改动的程序确实没变"。
+新增功能必然让对应程序与归档不一致，这是预期的，验收时应检查：
+
+```bash
+# 未改动的程序必须仍与归档逐字节相同
+cd gfx/dist && sha256sum -c ../../archive/v1-known-good/SHA256SUMS
+# 会报 panel / kms-display 不一致，其余三个 OK —— 这就是正确状态
+
+# 改动的程序则对比调用图，确认"只增不减"（没有误删原有分支）
+```
+
+#### 亮度是一次跨端改动（重要教训）
+
+亮度不是只在 `panel` 里加个 UI 就能工作的：
+
+```
+panel  ──bright N──▶  kms-display  ──write──▶  /sys/class/leds/lcd-backlight/brightness
+       (发命令)        (必须认识该命令)
+```
+
+还原 v1 时我把 `kms-display` 的 `bright` 分支删了，但下一轮又把 `panel` 的
+发送逻辑加回来，结果：**面板 UI 完全正常、触摸命中正确、格式正确、
+`kms-display` 日志里能打印 `kms: cmd='bright 120'`，但亮度毫无变化**——
+因为 `handle_cmd` 的 `sscanf` 分支链里没有 `bright`，命令被静默丢弃。
+
+为此补了两件事：
+
+1. `handle_cmd` 末尾对未知命令打印 `kms: unknown cmd '<op>'`
+2. `main` 里 `setvbuf(stderr, NULL, _IOLBF, 0)`——stderr 重定向到文件时默认全缓冲，
+   日志滞后数秒，排查时会把"命令已到"误判成"命令没到"
 
 2026-11-22 尝试在 v1 之上做的三处优化均已回退，原因记录在
 母仓库 `docs/调研/RMX2111_图形界面与触摸实现.md` §九：
