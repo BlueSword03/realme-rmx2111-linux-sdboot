@@ -1,0 +1,211 @@
+# linux_port-sdboot
+
+realme V5（RMX2111 / MT6853 / 天玑720）的 **SD 卡启动 Linux** 工具链。
+
+不修改内核、不碰 UFS、随时可回滚到 Android —— 通过替换 `boot` 分区的 ramdisk，
+在 SD 卡上的 ext4 镜像里启动 Alpine Linux，带触摸图形界面。
+
+---
+
+## 当前状态
+
+| 能力 | 状态 |
+|---|---|
+| 原厂 4.14 内核启动 | ✅ kernel / dtb 逐字节未修改 |
+| SD 卡 ext4 rootfs（loop 挂载 + switch_root） | ✅ |
+| Alpine Linux 3.20 (musl aarch64) | ✅ |
+| Python 3.12 | ✅ |
+| USB CDC-ACM 串口终端 | ✅ |
+| USB RNDIS 网络 + apk 联网 | ✅ |
+| DRM/KMS 显示（1080×2400 @60/90Hz） | ✅ |
+| 触摸输入（evdev） | ✅ |
+| 自制图形界面 + 状态栏 | ✅ v1 |
+| 背光调节 | 🟡 已验证硬件可用，UI 待重新集成 |
+| GPU 加速 | ❌ 无 musl 用户态 blob |
+
+### 已知问题
+
+**图形栈目前停在 v1**（`archive/v1-known-good/`）：panel 六按钮 + 状态栏正常，**没有亮度调节**。
+
+2026-11-22 尝试在 v1 之上做的三处优化均已回退，原因记录在
+母仓库 `docs/调研/RMX2111_图形界面与触摸实现.md` §九：
+
+1. **panel/statusd 改长连接批量写** → 状态栏消失（服务端只 accept 一次就阻塞在 read，长连接占住唯一服务线程）
+2. **socket 线程改 poll 多路复用** → panel 也无法启动（阻塞 socket 上 `for(;;)accept()` 会永久阻塞）
+3. **亮度按钮坐标** → `BAR_X+700+300 = 1080`，超出屏幕
+
+---
+
+## 目录结构
+
+```
+linux_port-sdboot/
+├── sdboot/                 启动链与 rootfs 构建
+│   ├── build.sh            构建 boot.img（含 kernel/dtb 逐字节校验）
+│   ├── mkalpine.sh         Alpine rootfs（--build 全量 / --gui 只更新图形栈）
+│   ├── mkrootfs.sh         busybox 构建的 ext4 rootfs
+│   ├── flash.sh            刷入 / 回滚 / 状态 / 读日志
+│   ├── rndis-host.sh       宿主机 USB 网络配置
+│   ├── addpkgs.py          离线下载 Alpine 包及依赖
+│   ├── init.c              自建 init：framebuffer + USB 串口 + SD + loop + switch_root
+│   ├── menu.c              音量键启动菜单
+│   ├── rootfs_src/         运行时脚本（/init、start-gui、gui-watchdog、ramroot）
+│   ├── bench/              基准测试脚本
+│   └── build/, out/        构建产物（不入库）
+│
+├── gfx/                    图形栈源码（全部静态 aarch64-musl）
+│   ├── build.sh            交叉编译全部程序
+│   ├── kms-display.c       常驻显示引擎（命令队列 + 脏矩形 + page flip）
+│   ├── panel.c             触摸控制面板
+│   ├── statusd.c           状态栏刷新守护
+│   ├── kmsctl.c            命令行绘图工具
+│   ├── tapd.c              触摸可视化
+│   └── kms-static.c        最小 KMS 验证程序
+│
+└── archive/v1-known-good/  实机验证可用的二进制快照（含 SHA256SUMS）
+```
+
+---
+
+## 构建
+
+依赖：LOS clang `clang-r547379`、musl sysroot、`compiler-rt`。
+路径通过环境变量覆盖：`CLANG` / `SYSROOT` / `RT`。
+
+```bash
+# 1. 编译图形程序（输出到 gfx/dist/）
+bash gfx/build.sh
+bash gfx/build.sh panel statusd        # 只构建指定目标
+
+# 2. 只更新图形栈并重建 ext4 镜像（推荐，不动 python / 工具链）
+bash sdboot/mkalpine.sh --gui
+
+# 3. 构建 boot.img（kernel/dtb 取自原厂备份，逐字节校验）
+bash sdboot/build.sh
+
+# 全量重建 rootfs（会清空，需显式确认）
+FORCE_REBUILD=1 bash sdboot/mkalpine.sh --build
+```
+
+> `sdboot/build.sh` 从 `$HOST_ROOT/backup/critical/boot.img` 取原厂镜像，
+> `$HOST_ROOT` 默认指向母工作区 `Realme_V5/`，可用环境变量覆盖。
+
+---
+
+## 刷入与回滚
+
+```bash
+# boot.img（fastboot，或 TWRP 里 dd 到 /dev/block/by-name/boot）
+fastboot flash boot sdboot/build/boot_sdboot.img
+
+# alpine.ext4（TWRP）
+adb push sdboot/out/alpine.ext4 /tmp/alpine.ext4
+adb shell 'mkdir -p /tmp/sd; mount -t vfat /dev/block/mmcblk0p1 /tmp/sd;
+           dd if=/tmp/alpine.ext4 of=/tmp/sd/alpine.ext4 bs=1M; sync; umount /tmp/sd'
+
+# 回滚到 Android（务必记住）
+fastboot flash boot $HOST_ROOT/backup/critical/boot.img
+```
+
+---
+
+## 关键约定
+
+### DRM 资源生命周期（最重要）
+
+CRTC 一旦开始扫描，就持有显存引用。以下操作会让面板断电、**只能重启恢复**：
+
+```c
+❌ SETCRTC(fb_id = 0)      // 触发 panel_disable()
+❌ DESTROY_DUMB            // 释放正在扫描的显存
+❌ RMFB                    // 删除正在使用的 framebuffer
+```
+
+**因此 `kms-display` 必须设计成永不退出的守护进程。**
+
+### 必须遵守的顺序
+
+```
+先填充缓冲 → 再 SETCRTC       （否则首帧空白）
+kms-display 常驻 → 不能被 kill
+```
+
+### socket 协议
+
+`kms-display` 在 `/tmp/kms.sock` 上接受一行一条的命令：
+
+```
+rect X Y W H COLOR          矩形填充
+frame X Y W H THICK COLOR   边框
+line X Y W H COLOR          细线
+text X Y SCALE [COLOR] TXT  文字（COLOR 可省略）
+clear COLOR                 全屏填充
+seek X Y W H                声明接下来重绘的区域（消除残影）
+bright N                    背光 1..2047（自动夹紧）
+diag                        回读扫描帧（诊断用）
+quit                        仅调试，退出后黑屏
+```
+
+Alpine 的 busybox `nc` 不支持 `-U`，用 `kmsctl` 代替：
+
+```sh
+kmsctl rect 100 200 300 400 FF0000
+kmsctl raw "rect 0 2060 1080 320 FF00FF"    # 任意命令透传
+kmsctl diag                                 # 回读显存诊断
+```
+
+---
+
+## 硬件实测参数
+
+| 项目 | 值 |
+|---|---|
+| 显示 | DRM `card0`，DSI connector 28，1080×2400 @60/90Hz，pitch 4320 |
+| 触摸 | `/dev/input/event2`（touchpanel），坐标 0..1079 / 0..2399 |
+| 背光 | `/sys/class/leds/lcd-backlight/brightness`（**不是** `/sys/class/backlight`），上限 **2047** |
+| 振动 | `/sys/class/leds/vibrator/` |
+| 按键 | `/dev/input/event1`（mtk-kpd），VOL_DOWN=114 VOL_UP=115 POWER=116 |
+| USB 串口 | `/dev/ttyGS0` ↔ 宿主 `/dev/ttyACM0` |
+| USB 网络 | `rndis0` ↔ 宿主 `enx021122334466` |
+| GPU | `/dev/mali0` 存在，但无 musl 用户态 blob → 不可用 |
+| 内存 | 7579 MB 总量，空闲约 7400 MB |
+
+### 内核能力边界
+
+```bash
+CONFIG_VT                    not set   # 屏幕不能当终端
+CONFIG_DEVMEM                not set
+CONFIG_KEXEC                 not set   # 无法真正双引导
+CONFIG_DRM_MEDIATEK          =y        # DRM/KMS 可用
+CONFIG_LEDS_MTK_DISP         =y        # 背光经 LED class
+CONFIG_MTK_GPU_SUPPORT       =y        # KMD 在，无用户态
+CONFIG_INPUT_EVDEV           =y
+CONFIG_USB_CONFIGFS_RNDIS    =y
+```
+
+---
+
+## 交叉编译要点
+
+**必须静态链接。** LOS 工具链把 musl libc 命名为 `libc_musl.so`，Alpine 里叫
+`libc.musl-aarch64.so.1`，动态链接会报 `Error loading shared library libc_musl.so`。
+
+```bash
+$CLANG --target=aarch64-linux-musl --sysroot=$SYSROOT \
+       -static -O2 -rtlib=compiler-rt --unwindlib=none \
+       -o out src.c "$RT"
+```
+
+DRM ioctl 的 `ptr` / `count` 必须**严格配对**——第二次调用前若不重置所有
+`*_ptr` 与 `count_*`，内核会往地址 0 写入并返回 `EFAULT`（`Bad address`）。
+
+---
+
+## 演进原则
+
+基于 2026-11-22 的回归教训：
+
+1. **协议层改动必须两端同步验证。** 客户端改批量发送时，服务端的连接模型要一起评估；只改一端会出现「某类客户端突然没反应」，失败点在百行之外。
+2. **一次只改一处。** 不要在同一提交里同时改连接模型、循环语义和内存布局。
+3. **先有可观测手段再优化。** `kmsctl diag` / `kmsctl raw` 能区分「没送到」「送到了没画」「画了没显示」三种情况。
+4. **布局要有约束。** 坐标应由「内容区 + 内边距 + 栅格」计算，不要手写魔法数字。

@@ -1,0 +1,73 @@
+#!/bin/sh
+# RMX2111 Alpine stage-2 init (exec'd by init.c after switch_root).
+#
+# Order matters:
+#   1. mount the pseudo filesystems
+#   2. configure USB network (needs /bin/sh + ip, so it must happen here)
+#   3. hand the CRTC to kms-display and keep it alive forever
+#   4. stay in PID1 hold loop (init.c already runs the serial shell)
+
+# ---- 1. pseudo filesystems ----
+mount -t proc     proc     /proc     2>/dev/null
+mount -t sysfs    sysfs    /sys      2>/dev/null
+mount -t devtmpfs devtmpfs /dev      2>/dev/null
+mount -t devpts   devpts   /dev/pts  2>/dev/null
+if ! grep -q ' /tmp ' /proc/mounts; then
+    mount -t tmpfs -o mode=1777 tmpfs /tmp 2>/dev/null
+fi
+hostname rmx2111 2>/dev/null
+
+echo ""
+echo "==========================================="
+echo "  RMX2111 SD-Boot - Alpine Linux"
+echo "==========================================="
+echo ""
+
+# ---- 2. USB RNDIS network ----
+for d in rndis0 usb0; do
+    [ -e "/sys/class/net/$d" ] || continue
+    ip link set lo up 2>/dev/null
+    ip link set "$d" up 2>/dev/null
+    ip addr add 192.168.42.2/24 dev "$d" 2>/dev/null
+    ip route add default via 192.168.42.1 2>/dev/null
+    echo "[net] $d configured"
+done
+if [ -e /sys/class/net/rndis0 ] || [ -e /sys/class/net/usb0 ]; then
+    printf 'nameserver 223.5.5.5\nnameserver 119.29.29.29\nnameserver 8.8.8.8\n' > /etc/resolv.conf
+fi
+
+# ---- 3. graphics: kms-display owns the CRTC, it must never die ----
+# The SD card does ~5 MB/s, but the panel refresh and app startup read from
+# the rootfs constantly. Copying it into RAM (7.4 GB free) removes that wall.
+# Toggle with:  touch /ram-root-on   (or  /sbin/ramroot --disable)
+RAM_MODE=0
+if ! grep -q 'rmx2111.noram=1' /proc/cmdline 2>/dev/null && [ -e /ram-root-on ]; then
+    RAM_MODE=1
+fi
+
+if [ -e /sys/class/drm/card0 ]; then
+    if [ -f /sbin/start-gui ]; then
+        if [ "$RAM_MODE" = "1" ] && [ -f /sbin/ramroot ]; then
+            echo "[ram] switching to tmpfs root before starting the GUI"
+            /sbin/ramroot && echo "[ram] failed, staying on SD"
+        fi
+        /sbin/start-gui
+    else
+        echo "[gui] /sbin/start-gui missing"
+    fi
+else
+    echo "[gui] no /dev/dri, staying headless"
+fi
+
+# ---- 4. PID1 hold ----
+# init.c already runs an interactive shell on /dev/ttyGS0. Opening another
+# one here would put two shells on the same tty and garble the console.
+if [ -e /dev/ttyGS0 ]; then
+    while true; do
+        /bin/sh /sbin/gui-watchdog >/dev/null 2>&1
+        sleep 30
+    done
+fi
+
+# No serial shell available: fall back to a console shell.
+exec /bin/sh -i

@@ -1,0 +1,39 @@
+#!/bin/sh
+# GUI watchdog.
+#
+# kms-display is special: once its DRM fd is gone the panel cannot be
+# re-enabled from userspace, so a dead compositor is NOT recoverable by
+# restarting it. We record the failure and leave the device reachable over
+# the USB serial console instead of spinning on a black screen.
+#
+#   gui-watchdog          run one check (called every 30s from /init)
+#   gui-watchdog --reboot-if-dead-compositor
+#                         reboot the whole box when kms-display is gone
+
+DEAD_FLAG=/tmp/kms-dead
+
+if ! pidof kms-display >/dev/null 2>&1; then
+    if [ ! -e "$DEAD_FLAG" ]; then
+        echo "[wdt] kms-display gone: panel cannot be revived, reboot required" >"$DEAD_FLAG"
+        echo "[wdt] kms-display gone (see /tmp/kms-display.log and /tmp/kms-dead)"
+    fi
+    if [ "$1" = "--reboot-if-dead-compositor" ]; then
+        sync
+        reboot -f
+    fi
+    exit 1
+fi
+
+rm -f "$DEAD_FLAG"
+
+if ! pidof panel >/dev/null 2>&1; then
+    echo "[wdt] panel gone, restarting"
+    /opt/kms/panel >/tmp/panel.log 2>&1 &
+fi
+
+if ! pidof statusd >/dev/null 2>&1; then
+    echo "[wdt] statusd gone, restarting"
+    /opt/kms/statusd 3 >/tmp/statusd.log 2>&1 &
+fi
+
+exit 0

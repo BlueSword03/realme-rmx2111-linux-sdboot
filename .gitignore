@@ -1,0 +1,33 @@
+# ---- 构建产物（可重新生成，不入库）----
+sdboot/out/
+sdboot/build/boot_sdboot.img
+sdboot/build/ramdisk.cpio.gz
+sdboot/build/ramdisk_root/
+sdboot/build/boot_unpack/
+sdboot/build/init
+sdboot/build/init.android_orig
+sdboot/build/menu
+gfx/dist/
+
+# ---- 下载缓存 / 第三方源码（体积大，可重取）----
+sdboot/alpine/pkgs/
+sdboot/alpine/x/
+sdboot/alpine/minirootfs.tar.gz
+sdboot/rootfs_src/busybox-1.36.1/
+sdboot/rootfs_src/busybox.tar.bz2
+sdboot/pylinux/
+sdboot/dl.log
+
+# ---- Python ----
+__pycache__/
+*.pyc
+
+# ---- 编辑器 / 系统 ----
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# ---- 敏感：设备备份镜像绝不入库 ----
+*.img
+!sdboot/build/.gitkeep

@@ -1,0 +1,95 @@
+#!/bin/sh
+# Switch the running system into a RAM (tmpfs) root.
+#
+# Why: the ext4 image lives on a vfat SD card that does ~5 MB/s. Every binary
+# page fault, every config read and every package install pays that tax. The
+# device has ~7.4 GB free RAM, so the whole rootfs (about 120 MB) fits easily.
+#
+# Usage:
+#   ramroot                 switch now
+#   ramroot --enable        create /ram-root-on so the next boot uses RAM mode
+#   ramroot --disable       remove the marker
+#   ramroot --status        show current mode
+#
+# Safety rules (learned the hard way):
+#   * kms-display must be stopped before the switch, because it holds the
+#     DRM fd and the dumb buffers. Killing it turns the panel dark, so this
+#     command REFUSES to run while the GUI is up unless --force is given.
+#   * /tmp is a separate tmpfs and must not be copied or it would recurse.
+
+set -u
+
+MARKS=/ram-root-on /mnt/sd/ram-root-on   # SD 镜像里的副本在 pivot 后依然存在
+NEWROOT=/mnt/.ramroot
+
+usage() {
+    sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+    exit 1
+}
+
+case "${1:-switch}" in
+--enable)   for m in $MARKS; do touch "$m" 2>/dev/null && break; done
+            echo "RAM mode enabled, reboot to apply"; exit 0 ;;
+--disable)  for m in $MARKS; do rm -f "$m" 2>/dev/null; done
+            echo "RAM mode disabled, reboot to apply"; exit 0 ;;
+--status)
+    if [ -e /ram-root-on ] || [ -e /mnt/sd/ram-root-on ]; then
+        echo "RAM mode: enabled (persistent)"; else echo "RAM mode: SD card"; fi
+    grep -E ' / | /mnt ' /proc/mounts
+    exit 0 ;;
+--force)    FORCE=1 ;;
+switch)     FORCE=0 ;;
+*)          usage ;;
+esac
+[ "${2:-}" = "--force" ] && FORCE=1
+
+[ -e /mnt/sd/ram-root-on ] && { echo "already in RAM mode"; exit 0; }
+
+if pidof kms-display >/dev/null 2>&1 && [ "${FORCE:-0}" != "1" ]; then
+    cat <<'EOF'
+refused: kms-display is running.
+
+Switching roots stops the compositor, which releases the DRM fd and turns
+the panel dark until the next boot. That is acceptable only if you mean it.
+
+  ramroot --force     proceed anyway (screen goes dark, reboot afterwards)
+
+EOF
+    exit 2
+fi
+
+echo "[ram] measuring rootfs"
+SIZE_KB=$(du -skx / 2>/dev/null | awk '{print $1}')
+echo "[ram] rootfs ~ $((SIZE_KB / 1024)) MB"
+
+mkdir -p "$NEWROOT"
+if ! mountpoint -q "$NEWROOT" 2>/dev/null; then
+    # size=0 means "as much as tmpfs wants"; the kernel caps it by RAM.
+    mount -t tmpfs -o mode=755 tmpfs "$NEWROOT" || { echo "[ram] mount failed"; exit 1; }
+fi
+
+echo "[ram] copying / (this takes ~25 s on a 5 MB/s card)"
+# -x stays on one filesystem, so the SD ext4 image is read but /tmp, /sys,
+# /proc and /dev (separate mounts) are skipped automatically.
+tar -C / -cf - -x . 2>/dev/null | tar -C "$NEWROOT" -xf - 2>/dev/null
+
+# Recreate the mountpoints the copy skipped.
+for d in proc sys dev tmp run; do mkdir -p "$NEWROOT/$d"; done
+
+echo "[ram] reopening the SD log on the new root"
+mkdir -p "$NEWROOT/mnt/sd"
+
+echo "[ram] switching"
+# pivot_root needs the new root to be a mountpoint and / to move aside.
+cd "$NEWROOT" || exit 1
+pivot_root . ./.old 2>/dev/null || {
+    # pivot_root unsupported: fall back to MS_MOVE + chroot via busybox.
+    echo "[ram] pivot_root failed, trying busybox switch_root"
+    exec /bin/busybox switch_root "$NEWROOT" /sbin/init
+}
+
+umount -l /.old 2>/dev/null
+rm -rf /.old 2>/dev/null
+
+echo "[ram] done, root is now tmpfs"
+exec /sbin/init

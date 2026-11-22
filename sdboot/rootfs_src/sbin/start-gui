@@ -1,0 +1,44 @@
+#!/bin/sh
+# Start the RMX2111 graphical stack (idempotent, watchdog friendly).
+#
+# Hard rule: kms-display owns the CRTC. If it exits the panel goes dark and
+# only a reboot brings it back, so we never kill it from here unless it is
+# already dead. Every step prints a [gui] line to the serial console.
+
+DEV=/dev/dri/card0
+LOG=/tmp/kms-display.log
+
+if [ ! -e "$DEV" ]; then
+    echo "[gui] no DRM device, staying headless"
+    exit 1
+fi
+
+# --- 1. kms-display (the compositor, must stay alive) ---
+if ! pidof kms-display >/dev/null 2>&1; then
+    # Only now is it safe to clean a stale socket: no owner exists.
+    rm -f /tmp/kms.sock
+    /opt/kms/kms-display >"$LOG" 2>&1 &
+    sleep 2
+    if ! pidof kms-display >/dev/null 2>&1; then
+        echo "[gui] kms-display failed:"
+        sed 's/^/        /' "$LOG" 2>/dev/null | tail -5
+        exit 1
+    fi
+    echo "[gui] kms-display up"
+else
+    echo "[gui] kms-display already running"
+fi
+
+# --- 2. panel (touch UI) ---
+if ! pidof panel >/dev/null 2>&1; then
+    /opt/kms/panel >/tmp/panel.log 2>&1 &
+    sleep 1
+fi
+
+# --- 3. statusd (realtime status bar) ---
+if ! pidof statusd >/dev/null 2>&1; then
+    /opt/kms/statusd 3 >/tmp/statusd.log 2>&1 &
+    sleep 1
+fi
+
+echo "[gui] started"
