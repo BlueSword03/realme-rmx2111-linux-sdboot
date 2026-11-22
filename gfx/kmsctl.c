@@ -5,8 +5,6 @@
  *   kmsctl rect X Y W H RRGGBB
  *   kmsctl text X Y SCALE "内容"
  *   kmsctl clear [RRGGBB]
- *   kmsctl diag                  回读显存，诊断合成器状态
- *   kmsctl raw "任意命令"         原样透传（调试用）
  *   kmsctl quit
  */
 #define _GNU_SOURCE
@@ -37,11 +35,8 @@ int main(int argc, char **argv) {
                  argv[2], argv[3], argv[4], argv[5]);
     } else if (strcmp(argv[1], "clear") == 0) {
         snprintf(cmd, sizeof(cmd), "clear %s", argc > 2 ? argv[2] : "000000");
-    } else if (strcmp(argv[1], "diag") == 0) {
-        snprintf(cmd, sizeof(cmd), "diag");
-    } else if (strcmp(argv[1], "raw") == 0 && argc >= 3) {
-        /* 原样透传：kmsctl raw "rect 0 2060 1080 320 FF0000" */
-        snprintf(cmd, sizeof(cmd), "%s", argv[2]);
+    } else if (strcmp(argv[1], "quit") == 0) {
+        snprintf(cmd, sizeof(cmd), "quit");
     } else {
         fprintf(stderr, "参数错误\n");
         return 1;

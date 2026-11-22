@@ -16,7 +16,6 @@
 #include <signal.h>
 #include <stdint.h>
 #include <time.h>
-#include <dirent.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 
@@ -40,17 +39,7 @@
 
 static volatile int g_run = 1;
 
-/* One long-lived connection, one write per refresh cycle.
- * A status bar refresh emits about a dozen commands; opening a socket per
- * command costs a connect/accept/close round trip each. */
-#define TXBUF 8192
-
-static int  g_sock = -1;
-static char g_tx[TXBUF];
-static size_t g_txn = 0;
-
-static int sock_connect(void) {
-    if (g_sock >= 0) return 0;
+static int send_cmd(const char *cmd) {
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return -1;
     struct sockaddr_un a;
@@ -58,94 +47,23 @@ static int sock_connect(void) {
     a.sun_family = AF_UNIX;
     strncpy(a.sun_path, SOCK, sizeof(a.sun_path) - 1);
     if (connect(fd, (struct sockaddr *)&a, sizeof(a)) < 0) { close(fd); return -1; }
-    g_sock = fd;
-    return 0;
-}
-
-static void sock_drop(void) {
-    if (g_sock >= 0) { close(g_sock); g_sock = -1; }
-    g_txn = 0;
-}
-
-static int tx_flush(void) {
-    if (g_txn == 0) return 0;
-    if (sock_connect() < 0) { g_txn = 0; return -1; }
-    size_t sent = 0;
-    while (sent < g_txn) {
-        ssize_t n = write(g_sock, g_tx + sent, g_txn - sent);
-        if (n <= 0) { sock_drop(); return -1; }
-        sent += (size_t)n;
-    }
-    g_txn = 0;
-    return 0;
-}
-
-static void tx(const char *line) {
-    size_t L = strlen(line);
-    if (g_txn + L + 1 > TXBUF) tx_flush();
-    if (L + 1 > TXBUF) return;
-    memcpy(g_tx + g_txn, line, L);
-    g_txn += L;
-    g_tx[g_txn++] = '\n';
-}
-
-/* Clip a screen-space rect to the status bar strip.
- *
- * The bar only owns y in [BAR_Y, BAR_Y + BAR_H). Anything that overflows is
- * dropped here rather than being handed to the compositor: a stray rect that
- * reaches into the panel's area shows up on screen as an unexpected block,
- * and it also makes the frame-diff diagnostic much harder to read.
- */
-static int crop(int *x, int *y, int *w, int *h, int *tx0, int *ty0) {
-    int x0 = *x < 0 ? 0 : *x;
-    int y0 = *y < BAR_Y ? BAR_Y : *y;
-    int x1 = *x + *w; if (x1 > SCR_W) x1 = SCR_W;
-    int y1 = *y + *h; if (y1 > BAR_Y + BAR_H) y1 = BAR_Y + BAR_H;
-    if (x1 <= x0 || y1 <= y0) return 0;
-    *tx0 = x0; *ty0 = y0;
-    *w = x1 - x0; *h = y1 - y0;
-    return 1;
+    ssize_t n = write(fd, cmd, strlen(cmd));
+    close(fd);
+    return n > 0 ? 0 : -1;
 }
 
 static void rect(int x,int y,int w,int h,unsigned int c){
-    int cx, cy;
-    if (!crop(&x, &y, &w, &h, &cx, &cy)) return;
-    char b[128]; snprintf(b,sizeof(b),"rect %d %d %d %d %06X",cx,cy,w,h,c&0xFFFFFF); tx(b);
+    char b[128]; snprintf(b,sizeof(b),"rect %d %d %d %d %06X",x,y,w,h,c&0xFFFFFF); send_cmd(b);
 }
 static void frame(int x,int y,int w,int h,int t,unsigned int c){
-    int cx, cy;
-    if (!crop(&x, &y, &w, &h, &cx, &cy)) return;
-    char b[128]; snprintf(b,sizeof(b),"frame %d %d %d %d %d %06X",cx,cy,w,h,t,c&0xFFFFFF); tx(b);
+    char b[128]; snprintf(b,sizeof(b),"frame %d %d %d %d %d %06X",x,y,w,h,t,c&0xFFFFFF); send_cmd(b);
 }
 static void text(int x,int y,int s,const char *t,unsigned int c){
-    /* text 的 y 是字形顶端，高度 8*scale；只裁剪 y，横向长度由合成器截断 */
-    if (y < BAR_Y || y + 8 * s > BAR_Y + BAR_H) return;
-    if (x < 0 || x >= SCR_W) return;
-    char b[320]; snprintf(b,sizeof(b),"text %d %d %d %06X %s",x,y,s,c&0xFFFFFF,t); tx(b);
+    char b[320]; snprintf(b,sizeof(b),"text %d %d %d %06X %s",x,y,s,c&0xFFFFFF,t); send_cmd(b);
 }
 
 /* ---- 采集 ---- */
-static int count_user_procs(void) {
-    DIR *d = opendir("/proc");
-    if (!d) return -1;
-    int n = 0;
-    struct dirent *e;
-    while ((e = readdir(d))) {
-        if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
-        char p[64], comm[64];
-        snprintf(p, sizeof(p), "/proc/%s/comm", e->d_name);
-        int fd = open(p, O_RDONLY);
-        if (fd < 0) continue;
-        ssize_t r = read(fd, comm, sizeof(comm) - 1);
-        close(fd);
-        if (r <= 0) continue;
-        comm[r] = 0;
-        if (comm[0] == '[') continue;   /* 内核线程 */
-        n++;
-    }
-    closedir(d);
-    return n;
-}
+
 
 static double read_cpu_load(void) {
     static long long prev_total = 0, prev_idle = 0;
@@ -298,28 +216,26 @@ static void draw_bar(void) {
      * 直接数 /proc/<pid> 目录，不走 shell 管道：busybox 的 grep 把 '^\['
      * 当成非法正则字符类，原来的写法每轮都会刷 "bad regex" 错误，
      * 而且拿到的数字是空的。内核线程（comm 以 '[' 开头）单独排除。 */
-    int nproc = count_user_procs();
+    int nproc = 0;
+    FILE *ps = popen("ps 2>/dev/null | grep -v '^[' | grep -vc '[k' ", "r");
+    if (ps) { if (fscanf(ps, "%d", &nproc) != 1) nproc = 0; pclose(ps); }
+    if (nproc > 0) nproc--;   /* 去掉表头 */
     snprintf(buf, sizeof(buf), "PROC %d", nproc);
     text(70, BAR_Y + 220, 3, buf, C_GRAY);
 
     /* 行分隔线，视觉上分区 */
     rect(60, BAR_Y + 145, SCR_W - 120, 2, C_BAR_BD);
 
-    tx_flush();
 }
 
 static void sig(int s) { (void)s; g_run = 0; }
 
 int main(int argc, char **argv) {
     int interval = 3;
-    int once = 0;
     if (argc > 1) {
-        if (!strcmp(argv[1], "--once")) once = 1;
-        else {
-            interval = atoi(argv[1]);
-            if (interval < 1) interval = 1;
-            if (interval > 60) interval = 60;
-        }
+        interval = atoi(argv[1]);
+        if (interval < 1) interval = 1;
+        if (interval > 60) interval = 60;
     }
 
     signal(SIGTERM, sig);
@@ -329,21 +245,12 @@ int main(int argc, char **argv) {
     /* 等 kms-display 就绪 */
     int ready = 0;
     for (int i = 0; i < 30; i++) {
-        tx("line 0 0 1 1 000000");
-        if (tx_flush() == 0) { ready = 1; break; }
+        if (send_cmd("line 0 0 1 1 000000") == 0) { ready = 1; break; }
         usleep(200000);
     }
     if (!ready) {
         fprintf(stderr, "statusd: kms.sock not available\n");
         return 1;
-    }
-
-    if (once) {
-        /* 诊断模式：只画一次，用来确认状态栏到底有没有画上去 */
-        fprintf(stderr, "statusd: --once\n");
-        draw_bar();
-        fprintf(stderr, "statusd: drew bar at y=%d h=%d\n", BAR_Y, BAR_H);
-        return 0;
     }
 
     fprintf(stderr, "statusd: interval=%ds\n", interval);
@@ -352,20 +259,8 @@ int main(int argc, char **argv) {
     read_cpu_load();
     sleep(1);
 
-    /* 首帧：statusd 可能比 panel 先画完。panel 会整屏清成背景色，
-     * 把状态栏盖掉，所以前 5 秒按 1 秒间隔重画几次，确保最后留下的是状态栏。 */
-    int warm = 0;
     while (g_run) {
-        /* Declare the strip we are about to repaint so the compositor can
-         * pre-load it from the scan buffer; without this a partial repaint
-         * leaves stale pixels behind (seen in the v1 synchronous path). */
-        char seek[64];
-        snprintf(seek, sizeof(seek), "seek 0 %d %d %d", BAR_Y - 4, SCR_W, BAR_H + 8);
-        tx(seek);
-
         draw_bar();
-
-        if (warm < 5) { warm++; usleep(1000000); continue; }
         for (int i = 0; i < interval * 10 && g_run; i++)
             usleep(100000);
     }

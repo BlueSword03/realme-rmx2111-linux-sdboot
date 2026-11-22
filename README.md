@@ -27,6 +27,22 @@ realme V5（RMX2111 / MT6853 / 天玑720）的 **SD 卡启动 Linux** 工具链�
 
 **图形栈目前停在 v1**（`archive/v1-known-good/`）：panel 六按钮 + 状态栏正常，**没有亮度调节**。
 
+#### v1 是当前可信基线
+
+`gfx/*.c` 已还原为 v1 源码，与 `archive/v1-known-good/` 的验证关系如下：
+
+| 程序 | 从源码重编译 vs 归档二进制 |
+|---|---|
+| `panel` | 字节完全相同 ✅ |
+| `statusd` | 字节完全相同 ✅ |
+| `kmsctl` | 字节完全相同 ✅ |
+| `tapd` | 字节完全相同 ✅ |
+| `kms-display` | 大小差 96 B（指令调度差异，调用图完全一致）🟡 |
+
+`gfx/dist/` 中的二进制直接取自归档，SHA256 与 `SHA256SUMS` 一致。
+还原过程中修正了若干偏离 v1 的真实功能差异（`text` 无颜色时的 token 解析、
+两段式 `GETRESOURCES`、connector 选择规则、SETCRTC 失败路径的 `munmap`/`RMFB`）。
+
 2026-11-22 尝试在 v1 之上做的三处优化均已回退，原因记录在
 母仓库 `docs/调研/RMX2111_图形界面与触摸实现.md` §九：
 
