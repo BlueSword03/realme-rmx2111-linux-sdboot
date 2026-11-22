@@ -208,19 +208,7 @@ static void draw_button(struct btn *b, int hover) {
     cmd_text(tx, ty, 5, b->label, C_WHITE);
 }
 
-/* 按钮网格的包围盒，用于 seek */
-#define BTN_AREA_X  BTN_MARGIN
-#define BTN_AREA_Y  BTN_R0_Y
-#define BTN_AREA_W  (3 * BTN_W + 2 * BTN_GAP)
-#define BTN_AREA_H  (3 * BTN_H + 2 * BTN_ROW_GAP)
-
 static void draw_buttons(void) {
-    /* 悬停高亮是局部重绘，双缓冲下必须先同步这块区域 */
-    char seek[64];
-    snprintf(seek, sizeof(seek), "seek %d %d %d %d",
-             BTN_AREA_X, BTN_AREA_Y, BTN_AREA_W, BTN_AREA_H);
-    send_cmd(seek);
-
     for (int i = 0; i < NBTN; i++)
         draw_button(&g_btns[i], i == g_hover);
 }
@@ -486,14 +474,6 @@ static int bright_x_to_value(int x) {
 /* 只重绘亮度轨 + 当前值文字，不重绘整页。
  * 拖动时每帧都会调用，整页重绘在 SD 卡上会明显卡顿。 */
 static void redraw_bar_only(void) {
-    /* 双缓冲下绘制帧与扫描帧是两块内存，局部重绘前先把这块从扫描帧
-     * 拷过来，否则提交后会看到旧内容。 */
-    char seek[64];
-    snprintf(seek, sizeof(seek), "seek %d %d %d %d",
-             INNER_X, BRI_VALUE_Y, INNER_W,
-             (BRI_BAR_Y + BRI_BAR_H) - BRI_VALUE_Y + 8);
-    send_cmd(seek);
-
     /* 轨道底 */
     cmd_rect(INNER_X, BRI_BAR_Y, INNER_W, BRI_BAR_H, C_BTN_BD);
     int fill = (int)((long long)INNER_W * g_bright / BL_MAX);
