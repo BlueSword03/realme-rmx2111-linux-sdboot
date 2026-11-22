@@ -60,6 +60,12 @@ install_gui() {
     done
     ok "5 个程序 -> /opt/kms"
 
+    # 诊断工具（可选）：电源探针，用于确认电池/充电字段
+    if [[ -f "$GFX/probe_power" ]]; then
+        install -m 0755 "$GFX/probe_power" "$RFS/opt/kms/probe_power"
+        ok "诊断工具 -> /opt/kms/probe_power"
+    fi
+
     for f in start-gui gui-watchdog ramroot; do
         install -m 0755 "$SRC/sbin/$f" "$RFS/sbin/$f"
     done

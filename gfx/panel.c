@@ -48,18 +48,32 @@ struct btn {
     int id;
 };
 
+/* 3 列 x 3 行。
+ * 列宽 = (SCR_W - 2*MARGIN - 2*GAP) / 3 = (1080 - 120 - 40) / 3 = 306
+ * 起点 60，末端 60 + 3*306 + 2*20 = 1018，右侧留 62，与左侧对称性足够。 */
+#define BTN_MARGIN  60
+#define BTN_GAP     20
+#define BTN_W       306
+#define BTN_H       220
+#define BTN_R0_Y    250
+#define BTN_ROW_GAP 25
+#define BTN_COL(n)  (BTN_MARGIN + (n) * (BTN_W + BTN_GAP))
+#define BTN_ROW(n)  (BTN_R0_Y + (n) * (BTN_H + BTN_ROW_GAP))
+
 static struct btn g_btns[] = {
-    { "SYSTEM",  60,  260, 460, 260, C_BLUE,   0 },
-    { "NETWORK", 560, 260, 460, 260, C_GREEN,  1 },
-    { "UPTIME",  60,  560, 460, 260, C_YELLOW, 2 },
-    { "MEMORY",  560, 560, 460, 260, C_YELLOW, 3 },
-    { "TOUCH",   60,  860, 460, 260, C_BLUE,   4 },
-    { "DISPLAY", 560, 860, 460, 260, C_GREEN,  5 },
+    { "SYSTEM",  BTN_COL(0), BTN_ROW(0), BTN_W, BTN_H, C_BLUE,   0 },
+    { "NETWORK", BTN_COL(1), BTN_ROW(0), BTN_W, BTN_H, C_GREEN,  1 },
+    { "BATTERY", BTN_COL(2), BTN_ROW(0), BTN_W, BTN_H, C_GREEN,  2 },
+    { "UPTIME",  BTN_COL(0), BTN_ROW(1), BTN_W, BTN_H, C_YELLOW, 3 },
+    { "MEMORY",  BTN_COL(1), BTN_ROW(1), BTN_W, BTN_H, C_YELLOW, 4 },
+    { "TOUCH",   BTN_COL(2), BTN_ROW(1), BTN_W, BTN_H, C_BLUE,   5 },
+    { "LOG",     BTN_COL(0), BTN_ROW(2), BTN_W, BTN_H, C_GRAY,   6 },
+    { "DISPLAY", BTN_COL(1), BTN_ROW(2), BTN_W, BTN_H, C_GREEN,  7 },
 };
 #define NBTN ((int)(sizeof(g_btns)/sizeof(g_btns[0])))
 
-#define CONTENT_Y   1220
-#define CONTENT_H   780      /* 到 2000 为止，下方 2060 留给状态栏 */
+#define CONTENT_Y   1000
+#define CONTENT_H   1000     /* 1000..2000，下方 2060 起是状态栏 */
 
 /* ---- 内容区栅格 ----
  * 内容区边框: x = CONTENT_X .. CONTENT_X + CONTENT_W - 1, 线宽 3
@@ -75,11 +89,11 @@ static struct btn g_btns[] = {
 /* 亮度页元素（相对内容区） */
 #define BRI_TITLE_Y  (CONTENT_Y)
 #define BRI_TITLE_H  90
-#define BRI_VALUE_Y  (CONTENT_Y + 140)          /* 1360 */
-#define BRI_BAR_Y    (CONTENT_Y + 270)          /* 1490 */
-#define BRI_BAR_H    110
-#define BRI_BTN_Y    (CONTENT_Y + 460)          /* 1680 */
-#define BRI_BTN_H    120
+#define BRI_VALUE_Y  (CONTENT_Y + 150)          /* 1150 */
+#define BRI_BAR_Y    (CONTENT_Y + 280)          /* 1280 */
+#define BRI_BAR_H    120
+#define BRI_BTN_Y    (CONTENT_Y + 480)          /* 1480 */
+#define BRI_BTN_H    130
 #define BRI_BTN_GAP  40
 #define BRI_BTN_W    ((INNER_W - 2 * BRI_BTN_GAP) / 3)   /* 280 */
 
@@ -467,15 +481,161 @@ static int bright_hit(int x, int y) {
     return 0;
 }
 
+/* ---- 电池页 ----
+ * 数据源：/sys/class/power_supply/battery/ 与 .../usb/ 下的属性文件。
+ * 具体字段名用 probe_power 在设备上确认过；缺失的项显示 "--"，不报错。 */
+static int read_num(const char *path, long *out) {
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    long v = 0;
+    int ok = (fscanf(f, "%ld", &v) == 1);
+    fclose(f);
+    if (ok && out) *out = v;
+    return ok ? 0 : -1;
+}
+
+static void read_str(const char *path, char *buf, size_t n) {
+    buf[0] = 0;
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    if (!fgets(buf, (int)n, f)) buf[0] = 0;
+    fclose(f);
+    buf[strcspn(buf, "\n\r")] = 0;
+}
+
+static void do_battery(void) {
+    static char buf[12][128];
+    const char *lines[12];
+    int n = 0;
+    char tmp[128];
+
+    /* 容量与状态 */
+    long cap = -1, vnow = -1, inow = -1, temp = -1;
+    char status[32], health[32], ptype[32];
+    read_num("/sys/class/power_supply/battery/capacity", &cap);
+    read_num("/sys/class/power_supply/battery/voltage_now", &vnow);
+    read_num("/sys/class/power_supply/battery/current_now", &inow);
+    read_num("/sys/class/power_supply/battery/temp", &temp);
+    read_str("/sys/class/power_supply/battery/status", status, sizeof(status));
+    read_str("/sys/class/power_supply/battery/health", health, sizeof(health));
+    read_str("/sys/class/power_supply/usb/type", ptype, sizeof(ptype));
+
+    if (cap >= 0) snprintf(tmp, sizeof(tmp), "Capacity : %ld%%", cap);
+    else          snprintf(tmp, sizeof(tmp), "Capacity : --");
+    snprintf(buf[n], sizeof(buf[n]), "%s", tmp); lines[n] = buf[n]; n++;
+
+    if (status[0]) snprintf(tmp, sizeof(tmp), "Status   : %s", status);
+    else           snprintf(tmp, sizeof(tmp), "Status   : --");
+    snprintf(buf[n], sizeof(buf[n]), "%s", tmp); lines[n] = buf[n]; n++;
+
+    if (vnow > 0) snprintf(tmp, sizeof(tmp), "Voltage  : %ld.%02ld V", vnow/1000000, (vnow/10000)%100);
+    else          snprintf(tmp, sizeof(tmp), "Voltage  : --");
+    snprintf(buf[n], sizeof(buf[n]), "%s", tmp); lines[n] = buf[n]; n++;
+
+    /* 电流 / 功率：charging 时 current_now 符号因平台而异，统一取绝对值 */
+    long ia = inow < 0 ? -inow : inow;
+    if (ia > 0) snprintf(tmp, sizeof(tmp), "Current  : %ld mA", ia/1000);
+    else        snprintf(tmp, sizeof(tmp), "Current  : --");
+    snprintf(buf[n], sizeof(buf[n]), "%s", tmp); lines[n] = buf[n]; n++;
+
+    if (vnow > 0 && ia > 0) {
+        long mw = (vnow / 1000) * (ia / 1000);
+        snprintf(tmp, sizeof(tmp), "Power    : %ld.%02ld W", mw/1000, (mw%1000)/10);
+    } else {
+        snprintf(tmp, sizeof(tmp), "Power    : --");
+    }
+    snprintf(buf[n], sizeof(buf[n]), "%s", tmp); lines[n] = buf[n]; n++;
+
+    if (temp > 0) snprintf(tmp, sizeof(tmp), "Temp     : %ld.%ld C", temp/10, temp%10);
+    else          snprintf(tmp, sizeof(tmp), "Temp     : --");
+    snprintf(buf[n], sizeof(buf[n]), "%s", tmp); lines[n] = buf[n]; n++;
+
+    if (health[0]) snprintf(tmp, sizeof(tmp), "Health   : %s", health);
+    else           snprintf(tmp, sizeof(tmp), "Health   : --");
+    snprintf(buf[n], sizeof(buf[n]), "%s", tmp); lines[n] = buf[n]; n++;
+
+    if (ptype[0]) snprintf(tmp, sizeof(tmp), "Charger  : %s", ptype);
+    else          snprintf(tmp, sizeof(tmp), "Charger  : --");
+    snprintf(buf[n], sizeof(buf[n]), "%s", tmp); lines[n] = buf[n]; n++;
+
+    show_message("BATTERY", lines, n);
+}
+
+/* ---- 日志页 ----
+ * 显示 miniinit.log（init.c 写在 SD 上）与 kms-display.log 的尾部。
+ * 只读末尾 4KB，避免把整份日志读进内存（SD 卡读取慢）。 */
+#define LOG_TAIL    4096
+#define LOG_LINES   12
+
+static int read_tail(const char *path, char *out, size_t cap) {
+    out[0] = 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
+    long sz = ftell(f);
+    if (sz < 0) { fclose(f); return -1; }
+    long start = sz > (long)cap ? sz - (long)cap : 0;
+    if (fseek(f, start, SEEK_SET) != 0) { fclose(f); return -1; }
+    size_t n = fread(out, 1, cap - 1, f);
+    fclose(f);
+    out[n] = 0;
+    return 0;
+}
+
+static void do_log(void) {
+    static char raw[LOG_TAIL];
+    static char buf[LOG_LINES][96];
+    const char *lines[LOG_LINES];
+    int n = 0;
+
+    if (read_tail("/mnt/sd/miniinit.log", raw, sizeof(raw)) != 0 &&
+        read_tail("/tmp/kms-display.log", raw, sizeof(raw)) != 0) {
+        show_message("LOG", NULL, 0);
+        return;
+    }
+
+    /* 从尾部往前数 LOG_LINES 行 */
+    int len = (int)strlen(raw);
+    int ends[LOG_LINES + 1];
+    int cnt = 0;
+    for (int i = len - 1; i >= 0 && cnt < LOG_LINES; i--) {
+        if (raw[i] == '\n') {
+            if (i + 1 < len && raw[i+1]) ends[cnt++] = i + 1;
+        }
+    }
+    if (cnt == 0 && len > 0) ends[cnt++] = 0;
+
+    for (int k = cnt - 1; k >= 0 && n < LOG_LINES; k--) {
+        int st = ends[k];
+        int en = (k == 0) ? len : ends[k-1];
+        if (en <= st) continue;
+        int L = en - st;
+        if (L > 90) { st = en - 90; L = 90; }
+        memcpy(buf[n], raw + st, (size_t)L);
+        buf[n][L] = 0;
+        buf[n][strcspn(buf[n], "\r\n")] = 0;
+        if (buf[n][0]) lines[n] = buf[n], n++;
+    }
+
+    if (n == 0) { show_message("LOG", NULL, 0); return; }
+
+    clear_content();
+    content_header("SYSTEM LOG (tail)", C_BTN_HI);
+    for (int i = 0; i < n; i++)
+        cmd_text(INNER_X, CONTENT_Y + 120 + i * 62, 3, buf[i], C_GRAY);
+}
+
 static void run_action(int id) {
     g_page_bright = 0;              /* 先关掉，避免旧页面的条带误命中 */
     switch (id) {
     case 0: do_system();      break;
     case 1: do_network();     break;
-    case 2: do_uptime();      break;
-    case 3: do_memory();      break;
-    case 4: do_touch();       break;
-    case 5: draw_bright(); g_page_bright = 1; break;
+    case 2: do_battery();     break;
+    case 3: do_uptime();      break;
+    case 4: do_memory();      break;
+    case 5: do_touch();       break;
+    case 6: do_log();         break;
+    case 7: draw_bright(); g_page_bright = 1; break;
     }
 }
 
