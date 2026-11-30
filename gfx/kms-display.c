@@ -167,9 +167,29 @@ static void draw_text(int x, int y, const char *s, uint32_t color, int scale) {
 }
 
 static void fill_rect(int x, int y, int w, int h, uint32_t color) {
-    for (int j = y; j < y + h; j++)
-        for (int i = x; i < x + w; i++)
-            putpx(i, j, color);
+    /* 按行填充，不做逐像素的边界检查和地址重算。
+     *
+     * 原实现每像素都要走一遍 putpx()：
+     *     4 次比较 + 1 次乘法 + 一次 g_pitch/4 除法
+     * 亮度条一次填充是 920x120 = 110,400 像素，光这些开销就够呛。
+     *
+     * 现在：先裁剪矩形，然后每行一次 memset 式的写。
+     * 一行的像素地址是连续的，用指针推进即可。 */
+    if (w <= 0 || h <= 0) return;
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > g_w) w = g_w - x;
+    if (y + h > g_h) h = g_h - y;
+    if (w <= 0 || h <= 0) return;
+
+    int stride = g_pitch / 4;
+    uint32_t *row = g_fb + (size_t)y * stride + x;
+    for (int j = 0; j < h; j++) {
+        /* 手写循环而不是 memset：颜色是 32 位，不是字节模式。
+         * -O2 下编译器会向量化这段。 */
+        for (int i = 0; i < w; i++) row[i] = color;
+        row += stride;
+    }
 }
 
 static void clear_screen(uint32_t color) {
@@ -477,11 +497,34 @@ static void *socket_thread(void *arg) {
 
         int cli = accept(srv, NULL, NULL);
         if (cli < 0) continue;
-        fprintf(stderr, "kms: client connected\n");
+        /* 不要在这里打印。每条连接一行日志，拖动时每秒几十行，
+         * 而 rootfs 在 SD 卡的 loop 设备上，写完就是一次磁盘 IO。
+         * 实测日志 20 分钟内涨到 279KB，直接拖慢交互。 */
 
-        char buf[512] = {0};
-        ssize_t n = read(cli, buf, sizeof(buf) - 1);
-        if (n > 0) handle_cmd(buf);
+        /* 一个连接里可以带多行命令（客户端批量绘制时用）。
+         * 逐行执行，全部跑完再让本次连接结束 —— 不要在这里做累积提交，
+         * 那需要引入"批次"概念，属于协议层改动，风险大。
+         *
+         * 注意：不能只 read 一次就当整包。unix socket 是流式的，
+         * 大批量时可能分多次到达，所以循环读到 EOF。 */
+        char buf[8192];
+        size_t used = 0;
+        for (;;) {
+            ssize_t n = read(cli, buf + used, sizeof(buf) - 1 - used);
+            if (n <= 0) break;
+            used += (size_t)n;
+            if (used >= sizeof(buf) - 1) break;   /* 防溢出：够了就停 */
+        }
+        buf[used] = 0;
+
+        if (used > 0) {
+            char *save = NULL;
+            char *line = strtok_r(buf, "\n", &save);
+            while (line) {
+                if (*line) handle_cmd(line);
+                line = strtok_r(NULL, "\n", &save);
+            }
+        }
         close(cli);
     }
     close(srv);

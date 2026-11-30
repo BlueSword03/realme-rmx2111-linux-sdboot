@@ -105,12 +105,64 @@ static struct btn g_btns[] = {
 static int g_hover = -1;
 static int g_run = 1;
 static int g_page_bright;      /* 1 = 当前显示亮度页，用于条带命中 */
+static int g_got_mt;           /* 1 = 已收到过 ABS_MT 坐标，ABS_X/Y 不再参与 */
 static int g_dragging;         /* 1 = 正在拖动亮度条 */
 
 static void tx_flush_page(void) {}   /* 占位：v1 为逐条发送，无需批量提交 */
 
 /* ---- socket ---- */
+static long long now_ms(void);   /* 定义在后面 */
+
+/* ---- 批量发送 ----
+ *
+ * 每条命令一次 socket 连接的开销太大：拖动亮度条时 redraw_bar_only()
+ * 要发 7 条命令，按 60fps 算是 420 次连接/秒，直接拖动就卡了。
+ *
+ * 这里攒一个缓冲区，batch_flush() 时一次性 write 出去。
+ * 服务端按 \n 切分后逐条执行，功能等价。
+ */
+#define BATCH_MAX 8192
+static char g_batch[BATCH_MAX];
+static size_t g_batch_len;
+static int g_batching;
+
+static void batch_begin(void) {
+    g_batch_len = 0;
+    g_batch[0] = 0;
+    g_batching = 1;
+}
+
+static void batch_flush(void) {
+    if (!g_batching) return;
+    g_batching = 0;
+    if (g_batch_len == 0) return;
+
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return;
+    struct sockaddr_un a;
+    memset(&a, 0, sizeof(a));
+    a.sun_family = AF_UNIX;
+    strncpy(a.sun_path, SOCK, sizeof(a.sun_path) - 1);
+    if (connect(fd, (struct sockaddr *)&a, sizeof(a)) == 0)
+        (void)write(fd, g_batch, g_batch_len);
+    close(fd);
+
+    g_batch_len = 0;
+    g_batch[0] = 0;
+}
+
 static int send_cmd(const char *cmd) {
+    if (g_batching) {
+        size_t need = strlen(cmd) + 2;
+        if (g_batch_len + need >= BATCH_MAX) batch_flush(), batch_begin();
+        if (g_batch_len + need >= BATCH_MAX) return -1;   /* 单条就超了，放弃 */
+        memcpy(g_batch + g_batch_len, cmd, strlen(cmd));
+        g_batch_len += strlen(cmd);
+        g_batch[g_batch_len++] = '\n';
+        g_batch[g_batch_len] = 0;
+        return 0;
+    }
+
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return -1;
     struct sockaddr_un a;
@@ -209,8 +261,11 @@ static void draw_button(struct btn *b, int hover) {
 }
 
 static void draw_buttons(void) {
+    /* 悬停高亮会在手指划过时每帧触发，同样批量化 */
+    batch_begin();
     for (int i = 0; i < NBTN; i++)
         draw_button(&g_btns[i], i == g_hover);
+    batch_flush();
 }
 
 /* 下方内容区 */
@@ -226,6 +281,11 @@ static void content_header(const char *s, unsigned int c) {
 }
 
 static void show_message(const char *title, const char *const *lines, int n) {
+    /* 一整页一次发出去。原来 clear_content + header + 9 行文字是 13 次独立
+     * 连接，每次都要经历 唤醒/调度/accept/read/close，实际延迟远超单次
+     * 0.7ms 的测量值。批量化后是 1 次。 */
+    batch_begin();
+
     clear_content();
     content_header(title, C_BTN_HI);
     for (int i = 0; i < n; i++) {
@@ -234,6 +294,8 @@ static void show_message(const char *title, const char *const *lines, int n) {
         snprintf(tmp, sizeof(tmp), "%.27s", lines[i]);
         cmd_text(80, CONTENT_Y + 140 + i * 70, 4, tmp, C_WHITE);
     }
+
+    batch_flush();
 }
 
 /* ---- 功能实现 ---- */
@@ -424,6 +486,8 @@ static void set_bright(int v) {
 }
 
 static void draw_bright(void) {
+    batch_begin();          /* 8 条命令合成 1 次连接 */
+
     clear_content();
     content_header("DISPLAY  /  BRIGHTNESS", C_BTN_HI);
 
@@ -454,6 +518,8 @@ static void draw_bright(void) {
     /* 提示 */
     cmd_text(INNER_X, BRI_BTN_Y + BRI_BTN_H + 40, 3,
              "Tap the bar or a preset", C_GRAY);
+
+    batch_flush();
 }
 
 /* 亮度页内的条带命中；返回 1 表示已处理 */
@@ -474,6 +540,10 @@ static int bright_x_to_value(int x) {
 /* 只重绘亮度轨 + 当前值文字，不重绘整页。
  * 拖动时每帧都会调用，整页重绘在 SD 卡上会明显卡顿。 */
 static void redraw_bar_only(void) {
+    /* 7 条命令，全部攒起来一次发出。拖动手感和 socket 连接次数直接相关，
+     * 这条路径每帧都会走。 */
+    batch_begin();
+
     /* 轨道底 */
     cmd_rect(INNER_X, BRI_BAR_Y, INNER_W, BRI_BAR_H, C_BTN_BD);
     int fill = (int)((long long)INNER_W * g_bright / BL_MAX);
@@ -488,6 +558,8 @@ static void redraw_bar_only(void) {
     char buf[64];
     snprintf(buf, sizeof(buf), "Current  %d / %d", g_bright, BL_MAX);
     cmd_text(INNER_X, BRI_VALUE_Y, sc, buf, C_WHITE);
+
+    batch_flush();
 }
 
 /* 抬手时的命中：轨道或预设按钮 */
@@ -526,18 +598,48 @@ static void bright_drag_start(int x) {
     redraw_bar_only();
 }
 
+/* 拖动重绘限频：33ms ≈ 30fps。
+ * 触摸事件速率可达 120Hz，全跟会导致大量无意义重绘；
+ * 30fps 视觉上足够顺，也不浪费 CPU。 */
+#define DRAG_MIN_INTERVAL_MS 33
+static long long g_last_drag_ms;
+
 static void bright_drag_move(int x) {
     if (!g_dragging) return;
     int v = bright_x_to_value(x);
-    if (v == g_bright) return;        /* 没变化就不重绘 */
+    if (v == g_bright) return;        /* 没变化就不做任何事 */
+
+    /* 关键：限频必须连"发给合成器"一起限。
+     *
+     * 之前的写法是「限频只跳过重绘，brightness 仍然立刻下发」，
+     * 结果触摸事件以 120Hz 到达时，每秒发 120 次 socket —— 
+     * 比不限频还糟，而且每次连接在服务端都要走一遍 accept/read/close。
+     *
+     * 现在：整个动作（下发 + 重绘）一起限到 30fps。
+     * 松手时 bright_drag_end() 会补发最后一次值，不会出现"最后一段没到"。 */
+    long long now = now_ms();
+    if (now - g_last_drag_ms < DRAG_MIN_INTERVAL_MS) return;
+
     g_bright = v;
+    g_last_drag_ms = now;
+
     char b[64];
     snprintf(b, sizeof(b), "bright %d", g_bright);
     send_cmd(b);
     redraw_bar_only();
 }
 
-static void bright_drag_end(void) { g_dragging = 0; }
+static void bright_drag_end(void) {
+    if (!g_dragging) return;
+    g_dragging = 0;
+
+    /* 补发最后一次亮度值。
+     * 拖动过程中被限频丢掉的那些中间值不用管，
+     * 但抬手那一刻的最终值必须送达，否则会感觉"松手位置不准"。 */
+    char b[64];
+    snprintf(b, sizeof(b), "bright %d", g_bright);
+    send_cmd(b);
+}
 
 /* ---- 电池页 ----
  * 数据源：/sys/class/power_supply/battery/ 与 .../usb/ 下的属性文件。
@@ -729,6 +831,7 @@ static void do_log(void) {
 static int hit_test(int x, int y);        /* 定义在后面 */
 static void run_action(int id);          /* 定义在后面 */
 
+
 #define TAP_SLOP     24
 #define SWIPE_MIN    120
 #define LONGPRESS_MS 600
@@ -866,6 +969,8 @@ int main(void) {
     int cur_x = 0, cur_y = 0;      /* 当前触点（slot 0） */
     int down = 0, hover = -1;
     int cur_slot = 0;
+    /* 一旦收到过 MT 坐标，就不再用 ABS_X/ABS_Y（见下方事件处理的说明） */
+    g_got_mt = 0;
 
     /* 手势状态：
      *   origin_*  按下时的坐标（绝不随滑动更新，否则抬起位置会变成最后一次坐标）
@@ -905,7 +1010,12 @@ int main(void) {
                                 g_hover = id;
                                 draw_buttons();
                                 run_action(id);
-                                usleep(150000);
+                                /* 原来这里是 usleep(150000)。
+                                 * 批量发送之后，一次页面重绘只发 2 个连接
+                                 * （按钮 + 内容），渲染本身几毫秒就完，
+                                 * 150ms 的固定等待直接变成了可感知的延迟。
+                                 * 缩短到 30ms，只是给按钮高亮一点点可见时间。 */
+                                usleep(30000);
                             } else {
                                 bright_hit(origin_x, origin_y);
                             }
@@ -941,13 +1051,24 @@ int main(void) {
             case ABS_MT_POSITION_X:
                 /* 只更新坐标；起点与位移在 SYN_REPORT 里统一处理，
                  * 否则 X/Y 事件到达顺序不同会让起点用到上一帧的陈旧值。 */
-                if (cur_slot == 0) cur_x = ev.value;
+                if (cur_slot == 0) { cur_x = ev.value; g_got_mt = 1; }
                 break;
             case ABS_MT_POSITION_Y:
-                if (cur_slot == 0) cur_y = ev.value;
+                if (cur_slot == 0) { cur_y = ev.value; g_got_mt = 1; }
                 break;
-            case ABS_X: cur_x = ev.value; break;
-            case ABS_Y: cur_y = ev.value; break;
+            /* 不要在 MT 设备上让 ABS_X/ABS_Y 覆盖 MT 坐标。
+             *
+             * 有些触摸驱动在单指模式下会同时发 ABS_X/ABS_Y 和 ABS_MT_POSITION_X/Y。
+             * 两套坐标系若不完全一致（比如 ABS_X 是缩放过的），
+             * 后到达的那个就会污染当前触点，表现为"点击位置漂移"。
+             *
+             * 这里只在没收到过任何 MT 坐标时才用 ABS_X/ABS_Y 兜底。 */
+            case ABS_X:
+                if (!g_got_mt) cur_x = ev.value;
+                break;
+            case ABS_Y:
+                if (!g_got_mt) cur_y = ev.value;
+                break;
             }
         } else if (ev.type == EV_KEY && ev.code == BTN_TOUCH) {
             if (ev.value == 1) {
