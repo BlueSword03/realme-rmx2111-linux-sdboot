@@ -44,3 +44,11 @@ gfx/tools/*.png
 # 本地保留在 gfx/firmware/，mkalpine.sh 会装入 /lib/firmware
 gfx/firmware/*.bin
 gfx/firmware/WIFI_RAM_CODE_*
+
+# ---- 内核编译产物（体积大，不入库）----
+build/kernel-out/
+build/kernel-build.log
+build/include-paths.txt
+
+# ---- 串口传输用的 base64 分块 ----
+_xfer/
