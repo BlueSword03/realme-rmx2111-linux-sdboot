@@ -567,53 +567,92 @@ static void do_battery(void) {
     int n = 0;
     char tmp[128];
 
-    /* 容量与状态 */
-    long cap = -1, vnow = -1, inow = -1, temp = -1;
-    char status[32], health[32], ptype[32];
-    read_num("/sys/class/power_supply/battery/capacity", &cap);
+    /* 数据源选择说明（2026-11-30 实机验证）：
+     *
+     * 在 PD 充电下，sysfs 里的 usb 子设备整体失准：
+     *     usb/online      = 0        但实际在充电
+     *     usb/current_max = 500000   实际上限 2000mA
+     *     charger/type    = Unknown  实际是 Mains
+     * 原因是 PD 走 Type-C CC 通道，不经过 D+/D- 检测，
+     * usb 子系统就不认为"插入"。
+     *
+     * 所以这里一律不读 usb 子设备，改读：
+     *     typec/port0/power_operation_mode  PD 是否协商
+     *     battery/current_now               实际电流
+     *     battery/current_max               允许上限
+     *     ac/online                         外部供电
+     */
+    long cap = -1, vnow = -1, inow = -1, imax = -1, temp = -1;
+    char status[32], health[32], pdmode[32];
+
+    read_num("/sys/class/power_supply/battery/capacity",    &cap);
     read_num("/sys/class/power_supply/battery/voltage_now", &vnow);
     read_num("/sys/class/power_supply/battery/current_now", &inow);
-    read_num("/sys/class/power_supply/battery/temp", &temp);
+    read_num("/sys/class/power_supply/battery/current_max", &imax);
+    read_num("/sys/class/power_supply/battery/temp",        &temp);
     read_str("/sys/class/power_supply/battery/status", status, sizeof(status));
     read_str("/sys/class/power_supply/battery/health", health, sizeof(health));
-    read_str("/sys/class/power_supply/usb/type", ptype, sizeof(ptype));
+    read_str("/sys/class/typec/port0/power_operation_mode", pdmode, sizeof(pdmode));
 
+    /* 电量 */
     if (cap >= 0) snprintf(tmp, sizeof(tmp), "Capacity : %ld%%", cap);
     else          snprintf(tmp, sizeof(tmp), "Capacity : --");
     snprintf(buf[n], sizeof(buf[n]), "%s", tmp); lines[n] = buf[n]; n++;
 
+    /* 状态 */
     if (status[0]) snprintf(tmp, sizeof(tmp), "Status   : %s", status);
     else           snprintf(tmp, sizeof(tmp), "Status   : --");
     snprintf(buf[n], sizeof(buf[n]), "%s", tmp); lines[n] = buf[n]; n++;
 
-    if (vnow > 0) snprintf(tmp, sizeof(tmp), "Voltage  : %ld.%02ld V", vnow/1000000, (vnow/10000)%100);
+    /* 充电协议：这是判断 PD 是否生效的唯一可靠来源 */
+    if (!strcmp(pdmode, "usb_power_delivery"))
+        snprintf(tmp, sizeof(tmp), "Protocol : USB PD");
+    else if (pdmode[0])
+        snprintf(tmp, sizeof(tmp), "Protocol : %s", pdmode);
+    else
+        snprintf(tmp, sizeof(tmp), "Protocol : --");
+    snprintf(buf[n], sizeof(buf[n]), "%s", tmp); lines[n] = buf[n]; n++;
+
+    /* 电压：battery/voltage_now 单位 mV */
+    if (vnow > 0) snprintf(tmp, sizeof(tmp), "Voltage  : %ld.%02ld V", vnow/1000, (vnow%1000)/10);
     else          snprintf(tmp, sizeof(tmp), "Voltage  : --");
     snprintf(buf[n], sizeof(buf[n]), "%s", tmp); lines[n] = buf[n]; n++;
 
-    /* 电流 / 功率：charging 时 current_now 符号因平台而异，统一取绝对值 */
+    /* 电流：充电时 current_now 为负（电流流入电池），取绝对值。
+     *
+     * 单位是 mA，不是标准 power_supply 约定的 μA —— 实测验证：
+     *   current_now = -1818，外挂电流计 1.9A，所以 1818 就是 1.8A。
+     * MTK 的 mtk_battery.c 里是 val->intval = fgcurrent * 100，
+     * 但上层 gauge 返回的量纲使得最终值是 mA 级。
+     * 这里按 mA 处理，不再除以 1000。 */
     long ia = inow < 0 ? -inow : inow;
-    if (ia > 0) snprintf(tmp, sizeof(tmp), "Current  : %ld mA", ia/1000);
+    if (ia > 0) snprintf(tmp, sizeof(tmp), "Current  : %ld mA", ia);
     else        snprintf(tmp, sizeof(tmp), "Current  : --");
     snprintf(buf[n], sizeof(buf[n]), "%s", tmp); lines[n] = buf[n]; n++;
 
+    /* 电流上限 */
+    if (imax > 0) snprintf(tmp, sizeof(tmp), "Max curr : %ld mA", imax);
+    else          snprintf(tmp, sizeof(tmp), "Max curr : --");
+    snprintf(buf[n], sizeof(buf[n]), "%s", tmp); lines[n] = buf[n]; n++;
+
+    /* 功率：mA * mV = μW，再 /1000 得 mW。
+     * 用 long long 避免大电流时溢出。 */
     if (vnow > 0 && ia > 0) {
-        long mw = (vnow / 1000) * (ia / 1000);
-        snprintf(tmp, sizeof(tmp), "Power    : %ld.%02ld W", mw/1000, (mw%1000)/10);
+        long mw = (long)(((long long)ia * vnow) / 1000);
+        snprintf(tmp, sizeof(tmp), "Power    : %ld.%02ld W", mw / 1000, (mw % 1000) / 10);
     } else {
         snprintf(tmp, sizeof(tmp), "Power    : --");
     }
     snprintf(buf[n], sizeof(buf[n]), "%s", tmp); lines[n] = buf[n]; n++;
 
-    if (temp > 0) snprintf(tmp, sizeof(tmp), "Temp     : %ld.%ld C", temp/10, temp%10);
+    /* 温度：单位 0.1℃ */
+    if (temp > 0) snprintf(tmp, sizeof(tmp), "Temp     : %ld.%ld C", temp / 10, temp % 10);
     else          snprintf(tmp, sizeof(tmp), "Temp     : --");
     snprintf(buf[n], sizeof(buf[n]), "%s", tmp); lines[n] = buf[n]; n++;
 
+    /* 健康 */
     if (health[0]) snprintf(tmp, sizeof(tmp), "Health   : %s", health);
     else           snprintf(tmp, sizeof(tmp), "Health   : --");
-    snprintf(buf[n], sizeof(buf[n]), "%s", tmp); lines[n] = buf[n]; n++;
-
-    if (ptype[0]) snprintf(tmp, sizeof(tmp), "Charger  : %s", ptype);
-    else          snprintf(tmp, sizeof(tmp), "Charger  : --");
     snprintf(buf[n], sizeof(buf[n]), "%s", tmp); lines[n] = buf[n]; n++;
 
     show_message("BATTERY", lines, n);
