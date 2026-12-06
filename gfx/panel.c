@@ -669,32 +669,36 @@ static void do_battery(void) {
     int n = 0;
     char tmp[128];
 
-    /* 数据源选择说明（2026-11-30 实机验证）：
+    /* 数据源选择说明（2026-11-30 ~ 12-06 实机与内核源码验证）：
      *
-     * 在 PD 充电下，sysfs 里的 usb 子设备整体失准：
-     *     usb/online      = 0        但实际在充电
-     *     usb/current_max = 500000   实际上限 2000mA
-     *     charger/type    = Unknown  实际是 Mains
-     * 原因是 PD 走 Type-C CC 通道，不经过 D+/D- 检测，
-     * usb 子系统就不认为"插入"。
+     * OPLUS 4.14 充电驱动（drivers/power/oplus/oplus_charger.c）中多处节点
+     * 与标准 power_supply 约定不同：
+     *     usb/current_max     = 500000   硬编码常量（不可信）
+     *     usb/voltage_max     = 5000000  硬编码常量（不可信）
+     *     battery/current_max = 2000     硬编码常量（实际 PD 5V/3A 可达 ~2.9A）
+     *     battery/charge_now  = charger_volt，实际是充电口 VBUS 电压（单位 mV）
+     *     battery/voltage_now = 电池电压（单位 mV）
+     *     battery/current_now = 电池电流（单位 mA，负值为充入，正值为放电）
      *
-     * 所以这里一律不读 usb 子设备，改读：
+     * 因此这里不读硬编码假值，改读：
      *     typec/port0/power_operation_mode  PD 是否协商
-     *     battery/current_now               实际电流
-     *     battery/current_max               允许上限
-     *     ac/online                         外部供电
+     *     battery/voltage_now               电池电压 (mV)
+     *     battery/charge_now                VBUS 输入电压 (mV)
+     *     battery/current_now               实际电池电流 (mA)
      */
-    long cap = -1, vnow = -1, inow = -1, imax = -1, temp = -1;
-    char status[32], health[32], pdmode[32];
+    long cap = -1, vnow = -1, inow = 0, vbus = -1, temp = -1;
+    int has_inow = 0;
+    char status[32], health[32], pdmode[32], pdrev[16];
 
     read_num("/sys/class/power_supply/battery/capacity",    &cap);
     read_num("/sys/class/power_supply/battery/voltage_now", &vnow);
-    read_num("/sys/class/power_supply/battery/current_now", &inow);
-    read_num("/sys/class/power_supply/battery/current_max", &imax);
+    has_inow = (read_num("/sys/class/power_supply/battery/current_now", &inow) == 0);
+    read_num("/sys/class/power_supply/battery/charge_now",  &vbus);
     read_num("/sys/class/power_supply/battery/temp",        &temp);
     read_str("/sys/class/power_supply/battery/status", status, sizeof(status));
     read_str("/sys/class/power_supply/battery/health", health, sizeof(health));
     read_str("/sys/class/typec/port0/power_operation_mode", pdmode, sizeof(pdmode));
+    read_str("/sys/class/typec/port0/usb_power_delivery_revision", pdrev, sizeof(pdrev));
 
     /* 电量 */
     if (cap >= 0) snprintf(tmp, sizeof(tmp), "Capacity : %ld%%", cap);
@@ -707,41 +711,49 @@ static void do_battery(void) {
     snprintf(buf[n], sizeof(buf[n]), "%s", tmp); lines[n] = buf[n]; n++;
 
     /* 充电协议：这是判断 PD 是否生效的唯一可靠来源 */
-    if (!strcmp(pdmode, "usb_power_delivery"))
-        snprintf(tmp, sizeof(tmp), "Protocol : USB PD");
-    else if (pdmode[0])
+    if (!strcmp(pdmode, "usb_power_delivery")) {
+        if (pdrev[0] && pdrev[0] != '0')
+            snprintf(tmp, sizeof(tmp),
+                     strchr(pdrev, '.') ? "Protocol : USB PD %s" : "Protocol : USB PD %s.0",
+                     pdrev);
+        else
+            snprintf(tmp, sizeof(tmp), "Protocol : USB PD");
+    } else if (pdmode[0])
         snprintf(tmp, sizeof(tmp), "Protocol : %s", pdmode);
     else
         snprintf(tmp, sizeof(tmp), "Protocol : --");
     snprintf(buf[n], sizeof(buf[n]), "%s", tmp); lines[n] = buf[n]; n++;
 
-    /* 电压：battery/voltage_now 单位 mV */
-    if (vnow > 0) snprintf(tmp, sizeof(tmp), "Voltage  : %ld.%02ld V", vnow/1000, (vnow%1000)/10);
-    else          snprintf(tmp, sizeof(tmp), "Voltage  : --");
+    /* 电池电压：battery/voltage_now 单位 mV */
+    if (vnow > 0) snprintf(tmp, sizeof(tmp), "VBAT     : %ld.%02ld V", vnow/1000, (vnow%1000)/10);
+    else          snprintf(tmp, sizeof(tmp), "VBAT     : --");
     snprintf(buf[n], sizeof(buf[n]), "%s", tmp); lines[n] = buf[n]; n++;
 
-    /* 电流：充电时 current_now 为负（电流流入电池），取绝对值。
-     *
-     * 单位是 mA，不是标准 power_supply 约定的 μA —— 实测验证：
-     *   current_now = -1818，外挂电流计 1.9A，所以 1818 就是 1.8A。
-     * MTK 的 mtk_battery.c 里是 val->intval = fgcurrent * 100，
-     * 但上层 gauge 返回的量纲使得最终值是 mA 级。
-     * 这里按 mA 处理，不再除以 1000。 */
+    /* 充电口电压：OPLUS 驱动把 charger_volt (mV) 暴露在 battery/charge_now */
+    if (vbus > 0) snprintf(tmp, sizeof(tmp), "VBUS     : %ld.%02ld V", vbus/1000, (vbus%1000)/10);
+    else          snprintf(tmp, sizeof(tmp), "VBUS     : --");
+    snprintf(buf[n], sizeof(buf[n]), "%s", tmp); lines[n] = buf[n]; n++;
+
+    /* 电流：单位 mA；内核侧负值为充入电池、正值为电池放电，
+     * 展示为 +N mA（充入）/ -N mA（净放电），便于一眼识别 500mA 口是否入不敷出。 */
     long ia = inow < 0 ? -inow : inow;
-    if (ia > 0) snprintf(tmp, sizeof(tmp), "Current  : %ld mA", ia);
-    else        snprintf(tmp, sizeof(tmp), "Current  : --");
+    if (has_inow) {
+        if (inow == 0) snprintf(tmp, sizeof(tmp), "Current  : 0 mA");
+        else           snprintf(tmp, sizeof(tmp), "Current  : %c%ld mA", inow < 0 ? '+' : '-', ia);
+    } else {
+        snprintf(tmp, sizeof(tmp), "Current  : --");
+    }
     snprintf(buf[n], sizeof(buf[n]), "%s", tmp); lines[n] = buf[n]; n++;
 
-    /* 电流上限 */
-    if (imax > 0) snprintf(tmp, sizeof(tmp), "Max curr : %ld mA", imax);
-    else          snprintf(tmp, sizeof(tmp), "Max curr : --");
-    snprintf(buf[n], sizeof(buf[n]), "%s", tmp); lines[n] = buf[n]; n++;
-
-    /* 功率：mA * mV = μW，再 /1000 得 mW。
+    /* 电池侧功率：mA * mV = μW，再 /1000 得 mW。
      * 用 long long 避免大电流时溢出。 */
-    if (vnow > 0 && ia > 0) {
+    if (vnow > 0 && has_inow) {
         long mw = (long)(((long long)ia * vnow) / 1000);
-        snprintf(tmp, sizeof(tmp), "Power    : %ld.%02ld W", mw / 1000, (mw % 1000) / 10);
+        if (inow == 0)
+            snprintf(tmp, sizeof(tmp), "Power    : 0.00 W");
+        else
+            snprintf(tmp, sizeof(tmp), "Power    : %c%ld.%02ld W",
+                     inow < 0 ? '+' : '-', mw / 1000, (mw % 1000) / 10);
     } else {
         snprintf(tmp, sizeof(tmp), "Power    : --");
     }
