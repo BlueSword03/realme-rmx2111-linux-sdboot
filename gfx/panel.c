@@ -21,6 +21,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <linux/input.h>
 
 #define SOCK        "/tmp/kms.sock"
@@ -69,6 +70,7 @@ static struct btn g_btns[] = {
     { "TOUCH",   BTN_COL(2), BTN_ROW(1), BTN_W, BTN_H, C_BLUE,   5 },
     { "LOG",     BTN_COL(0), BTN_ROW(2), BTN_W, BTN_H, C_GRAY,   6 },
     { "DISPLAY", BTN_COL(1), BTN_ROW(2), BTN_W, BTN_H, C_GREEN,  7 },
+    { "WIFI",    BTN_COL(2), BTN_ROW(2), BTN_W, BTN_H, C_BLUE,   8 },
 };
 #define NBTN ((int)(sizeof(g_btns)/sizeof(g_btns[0])))
 
@@ -97,6 +99,18 @@ static struct btn g_btns[] = {
 #define BRI_BTN_GAP  40
 #define BRI_BTN_W    ((INNER_W - 2 * BRI_BTN_GAP) / 3)   /* 280 */
 
+/* Wi-Fi 页元素（相对内容区，全部落在 INNER_X..INNER_R 与 CONTENT_Y..2000 内） */
+#define WIFI_BTN_Y    (CONTENT_Y + 300)                      /* 1300 */
+#define WIFI_BTN_H    96
+#define WIFI_BTN_GAP  30
+#define WIFI_BTN_W    ((INNER_W - 2 * WIFI_BTN_GAP) / 3)     /* 286 */
+#define WIFI_LIST_HDR (CONTENT_Y + 418)                      /* 1418 */
+#define WIFI_LIST_Y   (CONTENT_Y + 460)                      /* 1460 */
+#define WIFI_ROW_H    68
+#define WIFI_ROW_GAP  10
+#define WIFI_MAX_SHOW 6
+#define WIFI_MSG_Y    (CONTENT_Y + 940)                      /* 1940 */
+
 /* 背光范围：实测硬件上限 2047（写入 2048..4095 不报错但亮度不再变化） */
 #define BL_MAX       2047
 #define BL_DIM       120
@@ -105,6 +119,7 @@ static struct btn g_btns[] = {
 static int g_hover = -1;
 static int g_run = 1;
 static int g_page_bright;      /* 1 = 当前显示亮度页，用于条带命中 */
+static int g_page_wifi;        /* 1 = 当前显示 Wi-Fi 页，用于按钮与热点列表命中 */
 static int g_got_mt;           /* 1 = 已收到过 ABS_MT 坐标，ABS_X/Y 不再参与 */
 static int g_dragging;         /* 1 = 正在拖动亮度条 */
 
@@ -836,6 +851,482 @@ static void do_log(void) {
         cmd_text(INNER_X, CONTENT_Y + 120 + i * 62, 3, buf[i], C_GRAY);
 }
 
+/* ---- Wi-Fi 页 ----
+ * 复用 /sbin/wifi-up（CONSYS WMT + gen4m）与 iw/ip：
+ *   - 顶部状态区：State / SSID(+频段信号) / IPv4 / MAC
+ *   - 中部三键：WIFI ON|OFF / SCAN / RECONN（重连 /etc/wpa_supplicant.conf）
+ *   - 下部扫描列表：按信号强弱去重展示前 6 个热点，点击开放/已保存热点直连
+ */
+struct wifi_ap {
+    char ssid[64];
+    int  freq;
+    int  signal;
+    int  secured;   /* 1 = WPA/RSN/Privacy, 0 = OPEN */
+};
+
+struct wifi_state {
+    int  present;       /* 1 = /sys/class/net/wlan0 存在 */
+    int  connected;     /* 1 = iw link 显示 Connected */
+    int  freq;
+    int  signal;
+    char ssid[64];
+    char ipv4[48];
+    char mac[32];
+    char saved_ssid[64];
+};
+
+static struct wifi_ap g_wifi_aps[WIFI_MAX_SHOW];
+static int  g_wifi_nap = 0;
+static int  g_wifi_scanned = 0;
+static char g_wifi_msg[96] = "Tap ON/OFF, SCAN or RECONN";
+
+static void sanitize_text(char *s) {
+    for (; *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c < 0x20 || c == 0x7f) *s = ' ';
+    }
+}
+
+static void wifi_read_saved_ssid(char *out, size_t cap) {
+    out[0] = 0;
+    const char *paths[2] = { "/etc/wpa_supplicant.conf", "/tmp/wpa.conf" };
+    for (int p = 0; p < 2; p++) {
+        FILE *f = fopen(paths[p], "r");
+        if (!f) continue;
+        char l[256];
+        while (fgets(l, sizeof(l), f)) {
+            char *q = strstr(l, "ssid=\"");
+            if (!q) continue;
+            q += 6;
+            char *e = strchr(q, '"');
+            if (!e) continue;
+            size_t len = (size_t)(e - q);
+            if (len >= cap) len = cap - 1;
+            memcpy(out, q, len);
+            out[len] = 0;
+            sanitize_text(out);
+            fclose(f);
+            return;
+        }
+        fclose(f);
+    }
+}
+
+/* MTK gen4m 开启了 CFG_SUPPORT_PERSIST_NETDEV=1：写 '0' 到 /dev/wmtWifi 关机后，
+ * /sys/class/net/wlan0 会保留不注销；而 /proc/net/wlan/country 随 wlanProbe/wlanRemove
+ * 严格成对创建与移除，是判断 Wi-Fi 射频真实开关状态的可靠依据。 */
+static int wifi_is_on(void) {
+    return access("/proc/net/wlan/country", F_OK) == 0 &&
+           access("/sys/class/net/wlan0", F_OK) == 0;
+}
+
+static void wifi_query_status(struct wifi_state *st) {
+    memset(st, 0, sizeof(*st));
+    st->signal = -120;
+    wifi_read_saved_ssid(st->saved_ssid, sizeof(st->saved_ssid));
+
+    if (!wifi_is_on())
+        return;
+    st->present = 1;
+
+    read_str("/sys/class/net/wlan0/address", st->mac, sizeof(st->mac));
+
+    FILE *f = popen("ip -4 -o addr show dev wlan0 2>/dev/null", "r");
+    if (f) {
+        char l[256];
+        while (fgets(l, sizeof(l), f)) {
+            char *p = strstr(l, "inet ");
+            if (p && sscanf(p + 5, "%47s", st->ipv4) == 1)
+                break;
+        }
+        pclose(f);
+    }
+
+    f = popen("iw dev wlan0 link 2>/dev/null", "r");
+    if (f) {
+        char l[256];
+        while (fgets(l, sizeof(l), f)) {
+            l[strcspn(l, "\r\n")] = 0;
+            if (!strncmp(l, "Connected to ", 13)) {
+                st->connected = 1;
+            } else {
+                char *p = l;
+                while (*p == ' ' || *p == '\t') p++;
+                if (!strncmp(p, "SSID: ", 6)) {
+                    snprintf(st->ssid, sizeof(st->ssid), "%s", p + 6);
+                    sanitize_text(st->ssid);
+                } else if (!strncmp(p, "freq: ", 6)) {
+                    st->freq = atoi(p + 6);
+                } else if (!strncmp(p, "signal: ", 8)) {
+                    st->signal = atoi(p + 8);
+                }
+            }
+        }
+        pclose(f);
+    }
+}
+
+static int run_cmd_argv(const char *const argv[]) {
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        int logfd = open("/tmp/wifi-panel.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (logfd >= 0) {
+            dup2(logfd, STDOUT_FILENO);
+            dup2(logfd, STDERR_FILENO);
+            close(logfd);
+        }
+        execv(argv[0], (char *const *)argv);
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return -1;
+    }
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+static int wifi_parse_scan_cmd(const char *cmd, struct wifi_ap *cands, int max_cands) {
+    FILE *f = popen(cmd, "r");
+    if (!f) return 0;
+
+    int nc = 0;
+    struct wifi_ap cur;
+    int in_bss = 0;
+    memset(&cur, 0, sizeof(cur));
+    cur.signal = -120;
+
+    char l[384];
+    while (fgets(l, sizeof(l), f)) {
+        l[strcspn(l, "\r\n")] = 0;
+        if (!strncmp(l, "BSS ", 4)) {
+            if (in_bss && cur.ssid[0] && strncmp(cur.ssid, "\\x00", 4) != 0) {
+                /* 按 SSID 去重：保留更强信号（相同时优先 5GHz） */
+                int found = -1;
+                for (int i = 0; i < nc; i++) {
+                    if (!strcmp(cands[i].ssid, cur.ssid)) { found = i; break; }
+                }
+                if (found >= 0) {
+                    if (cur.signal > cands[found].signal ||
+                        (cur.signal == cands[found].signal && cur.freq > cands[found].freq))
+                        cands[found] = cur;
+                } else if (nc < max_cands) {
+                    cands[nc++] = cur;
+                }
+            }
+            memset(&cur, 0, sizeof(cur));
+            cur.signal = -120;
+            in_bss = 1;
+            continue;
+        }
+        if (!in_bss) continue;
+        char *p = l;
+        while (*p == ' ' || *p == '\t') p++;
+        if (!strncmp(p, "freq: ", 6)) {
+            cur.freq = atoi(p + 6);
+        } else if (!strncmp(p, "signal: ", 8)) {
+            cur.signal = atoi(p + 8);
+        } else if (!strncmp(p, "SSID: ", 6)) {
+            snprintf(cur.ssid, sizeof(cur.ssid), "%s", p + 6);
+            sanitize_text(cur.ssid);
+        } else if (!strncmp(p, "RSN:", 4) || !strncmp(p, "WPA:", 4)) {
+            cur.secured = 1;
+        } else if (!strncmp(p, "capability:", 11) && strstr(p, "Privacy")) {
+            cur.secured = 1;
+        }
+    }
+    pclose(f);
+
+    if (in_bss && cur.ssid[0] && strncmp(cur.ssid, "\\x00", 4) != 0) {
+        int found = -1;
+        for (int i = 0; i < nc; i++) {
+            if (!strcmp(cands[i].ssid, cur.ssid)) { found = i; break; }
+        }
+        if (found >= 0) {
+            if (cur.signal > cands[found].signal ||
+                (cur.signal == cands[found].signal && cur.freq > cands[found].freq))
+                cands[found] = cur;
+        } else if (nc < max_cands) {
+            cands[nc++] = cur;
+        }
+    }
+    return nc;
+}
+
+static int wifi_do_scan(void) {
+    struct wifi_ap cands[64];
+    (void)system("ip link set wlan0 up 2>/dev/null");
+    int nc = wifi_parse_scan_cmd("iw dev wlan0 scan 2>/dev/null", cands, 64);
+    if (nc == 0) {
+        /* 刚开启 Wi-Fi 或 wpa_supplicant 正在扫描时 iw 可能返回 -EBUSY，短暂等待后重试一次 */
+        usleep(600000);
+        nc = wifi_parse_scan_cmd("iw dev wlan0 scan 2>/dev/null", cands, 64);
+    }
+    if (nc == 0)
+        nc = wifi_parse_scan_cmd("iw dev wlan0 scan dump 2>/dev/null", cands, 64);
+
+    /* 按信号从强到弱排序 */
+    for (int i = 0; i < nc; i++) {
+        for (int j = i + 1; j < nc; j++) {
+            if (cands[j].signal > cands[i].signal) {
+                struct wifi_ap tmp = cands[i];
+                cands[i] = cands[j];
+                cands[j] = tmp;
+            }
+        }
+    }
+
+    g_wifi_nap = nc < WIFI_MAX_SHOW ? nc : WIFI_MAX_SHOW;
+    for (int i = 0; i < g_wifi_nap; i++)
+        g_wifi_aps[i] = cands[i];
+    g_wifi_scanned = 1;
+    return nc;
+}
+
+/* 在执行耗时操作（wifi-up / scan / reconnect）前立即更新底部状态条，给用户即时反馈 */
+static void wifi_draw_banner(const char *msg, unsigned int color) {
+    batch_begin();
+    cmd_rect(INNER_X, WIFI_MSG_Y - 4, INNER_W, 38, C_BG);
+    char tmp[64];
+    snprintf(tmp, sizeof(tmp), "%.42s", msg);
+    cmd_text(INNER_X, WIFI_MSG_Y, 3, tmp, color);
+    batch_flush();
+}
+
+static void draw_wifi(void) {
+    struct wifi_state st;
+    wifi_query_status(&st);
+
+    batch_begin();
+
+    clear_content();
+    content_header("WIFI", C_BTN_HI);
+
+    char line[128];
+    int sy = CONTENT_Y + 112;
+    int step = 46;
+
+    /* 1. State */
+    const char *st_str = "OFF";
+    unsigned int st_col = C_GRAY;
+    if (st.connected) {
+        st_str = "CONNECTED";
+        st_col = C_GREEN;
+    } else if (st.present) {
+        st_str = "UP (not connected)";
+        st_col = C_YELLOW;
+    }
+    snprintf(line, sizeof(line), "State : %s", st_str);
+    cmd_text(INNER_X, sy, 3, line, st_col);
+
+    /* 2. SSID + Band + Signal */
+    if (st.connected && st.ssid[0]) {
+        const char *band = st.freq >= 5000 ? "5G" : (st.freq > 0 ? "2.4G" : "?");
+        if (st.signal > -120)
+            snprintf(line, sizeof(line), "SSID  : %.20s (%s %ddBm)", st.ssid, band, st.signal);
+        else
+            snprintf(line, sizeof(line), "SSID  : %.28s", st.ssid);
+    } else if (st.saved_ssid[0]) {
+        snprintf(line, sizeof(line), "Saved : %.28s", st.saved_ssid);
+    } else {
+        snprintf(line, sizeof(line), "SSID  : --");
+    }
+    cmd_text(INNER_X, sy + step, 3, line, C_WHITE);
+
+    /* 3. IPv4 */
+    if (st.ipv4[0]) snprintf(line, sizeof(line), "IPv4  : %s", st.ipv4);
+    else            snprintf(line, sizeof(line), "IPv4  : --");
+    cmd_text(INNER_X, sy + step * 2, 3, line, st.ipv4[0] ? C_GREEN : C_GRAY);
+
+    /* 4. MAC */
+    if (st.mac[0]) snprintf(line, sizeof(line), "MAC   : %s", st.mac);
+    else           snprintf(line, sizeof(line), "MAC   : --");
+    cmd_text(INNER_X, sy + step * 3, 3, line, C_GRAY);
+
+    /* 三个操作按钮：WIFI ON/OFF、SCAN、RECONN */
+    const char *blabels[3] = {
+        st.present ? "WIFI OFF" : "WIFI ON",
+        "SCAN",
+        "RECONN"
+    };
+    unsigned int bacc[3] = {
+        st.present ? C_RED : C_GREEN,
+        C_BLUE,
+        C_YELLOW
+    };
+    for (int k = 0; k < 3; k++) {
+        int bx = INNER_X + k * (WIFI_BTN_W + WIFI_BTN_GAP);
+        cmd_rect(bx, WIFI_BTN_Y, WIFI_BTN_W, WIFI_BTN_H, C_BTN_BG);
+        cmd_frame(bx, WIFI_BTN_Y, WIFI_BTN_W, WIFI_BTN_H, 3, C_BTN_BD);
+        cmd_rect(bx, WIFI_BTN_Y, 8, WIFI_BTN_H, bacc[k]);
+        int tw = text_w(4, blabels[k]);
+        int tx = bx + (WIFI_BTN_W - tw) / 2;
+        if (tx < bx + 14) tx = bx + 14;
+        cmd_text(tx, WIFI_BTN_Y + (WIFI_BTN_H - 32) / 2, 4, blabels[k], C_WHITE);
+    }
+
+    /* 扫描列表标题 */
+    if (!st.present) {
+        cmd_text(INNER_X, WIFI_LIST_HDR, 3, "NEARBY NETWORKS (Wi-Fi is OFF)", C_GRAY);
+        cmd_text(INNER_X, WIFI_LIST_Y + 20, 3, "Tap WIFI ON to start CONSYS/gen4m", C_GRAY);
+    } else if (!g_wifi_scanned) {
+        cmd_text(INNER_X, WIFI_LIST_HDR, 3, "NEARBY NETWORKS", C_GRAY);
+        cmd_text(INNER_X, WIFI_LIST_Y + 20, 3, "Tap SCAN to search nearby APs", C_GRAY);
+    } else if (g_wifi_nap == 0) {
+        cmd_text(INNER_X, WIFI_LIST_HDR, 3, "NEARBY NETWORKS (0 found)", C_GRAY);
+        cmd_text(INNER_X, WIFI_LIST_Y + 20, 3, "Tap SCAN to retry", C_GRAY);
+    } else {
+        snprintf(line, sizeof(line), "NEARBY NETWORKS (%d shown, tap row)", g_wifi_nap);
+        cmd_text(INNER_X, WIFI_LIST_HDR, 3, line, C_GRAY);
+
+        for (int i = 0; i < g_wifi_nap; i++) {
+            struct wifi_ap *ap = &g_wifi_aps[i];
+            int ry = WIFI_LIST_Y + i * (WIFI_ROW_H + WIFI_ROW_GAP);
+            int is_cur = (st.connected && !strcmp(st.ssid, ap->ssid));
+            int is_sav = (st.saved_ssid[0] && !strcmp(st.saved_ssid, ap->ssid));
+            unsigned int bd = is_cur ? C_GREEN : (is_sav ? C_BLUE : C_BTN_BD);
+
+            cmd_rect(INNER_X, ry, INNER_W, WIFI_ROW_H, C_BTN_BG);
+            cmd_frame(INNER_X, ry, INNER_W, WIFI_ROW_H, 2, bd);
+
+            char left[40];
+            if (is_cur) snprintf(left, sizeof(left), "* %.20s", ap->ssid);
+            else        snprintf(left, sizeof(left), "%.22s", ap->ssid);
+            cmd_text(INNER_X + 20, ry + 20, 3, left, is_cur ? C_GREEN : C_WHITE);
+
+            const char *band = ap->freq >= 5000 ? "5G" : "2G";
+            const char *sec  = ap->secured ? (is_sav ? "SAVED" : "WPA") : "OPEN";
+            unsigned int scol = ap->signal >= -60 ? C_GREEN :
+                               (ap->signal >= -75 ? C_YELLOW : C_GRAY);
+            char right[32];
+            snprintf(right, sizeof(right), "%s %ddBm %s", band, ap->signal, sec);
+            int rw = text_w(3, right);
+            int rx = INNER_R - 20 - rw;
+            if (rx < INNER_X + 480) rx = INNER_X + 480;
+            cmd_text(rx, ry + 20, 3, right, scol);
+        }
+    }
+
+    /* 底部提示行 */
+    snprintf(line, sizeof(line), "%.42s", g_wifi_msg);
+    cmd_text(INNER_X, WIFI_MSG_Y, 3, line, C_YELLOW);
+
+    batch_flush();
+}
+
+static void drain_touch(int fd) {
+    if (fd < 0) return;
+    struct input_event ev;
+    while (read(fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev))
+        ;
+}
+
+static int wifi_hit(int x, int y, int touch_fd) {
+    if (!g_page_wifi) return 0;
+
+    /* 1. 三个动作按钮 */
+    if (y >= WIFI_BTN_Y && y < WIFI_BTN_Y + WIFI_BTN_H) {
+        for (int k = 0; k < 3; k++) {
+            int bx = INNER_X + k * (WIFI_BTN_W + WIFI_BTN_GAP);
+            if (x < bx || x >= bx + WIFI_BTN_W) continue;
+
+            if (k == 0) {
+                if (wifi_is_on()) {
+                    wifi_draw_banner("Powering off Wi-Fi...", C_YELLOW);
+                    const char *argv[] = { "/sbin/wifi-up", "off", NULL };
+                    int rc = run_cmd_argv(argv);
+                    g_wifi_nap = 0;
+                    g_wifi_scanned = 0;
+                    snprintf(g_wifi_msg, sizeof(g_wifi_msg), "%s",
+                             rc == 0 ? "Wi-Fi powered OFF" : "Power off failed");
+                } else {
+                    wifi_draw_banner("Powering on Wi-Fi (CONSYS)...", C_YELLOW);
+                    const char *argv[] = { "/sbin/wifi-up", "up", NULL };
+                    int rc = run_cmd_argv(argv);
+                    if (rc == 0) {
+                        wifi_draw_banner("Wi-Fi ON, scanning nearby APs...", C_YELLOW);
+                        int total = wifi_do_scan();
+                        if (total > 0)
+                            snprintf(g_wifi_msg, sizeof(g_wifi_msg),
+                                     "Wi-Fi ON: found %d APs (top %d)", total, g_wifi_nap);
+                        else
+                            snprintf(g_wifi_msg, sizeof(g_wifi_msg),
+                                     "Wi-Fi ON (tap SCAN to retry)");
+                    } else {
+                        snprintf(g_wifi_msg, sizeof(g_wifi_msg),
+                                 "Wi-Fi ON failed (see /tmp/wifi-panel.log)");
+                    }
+                }
+                drain_touch(touch_fd);
+                draw_wifi();
+                return 1;
+            }
+
+            if (k == 1) {
+                if (!wifi_is_on()) {
+                    snprintf(g_wifi_msg, sizeof(g_wifi_msg), "Wi-Fi is OFF; tap WIFI ON first");
+                    draw_wifi();
+                    return 1;
+                }
+                wifi_draw_banner("Scanning nearby APs...", C_YELLOW);
+                int total = wifi_do_scan();
+                if (total > 0)
+                    snprintf(g_wifi_msg, sizeof(g_wifi_msg), "Found %d APs (showing top %d)", total, g_wifi_nap);
+                else
+                    snprintf(g_wifi_msg, sizeof(g_wifi_msg), "No APs found (check iw / retry)");
+                drain_touch(touch_fd);
+                draw_wifi();
+                return 1;
+            }
+
+            if (k == 2) {
+                wifi_draw_banner("Reconnecting saved Wi-Fi...", C_YELLOW);
+                const char *argv[] = { "/sbin/wifi-up", "reconnect", NULL };
+                int rc = run_cmd_argv(argv);
+                snprintf(g_wifi_msg, sizeof(g_wifi_msg), "%s",
+                         rc == 0 ? "Connected via saved config" : "Reconnect failed (no saved config?)");
+                drain_touch(touch_fd);
+                draw_wifi();
+                return 1;
+            }
+        }
+    }
+
+    /* 2. 点击扫描列表行 */
+    if (g_wifi_scanned && g_wifi_nap > 0 && x >= INNER_X && x < INNER_R) {
+        for (int i = 0; i < g_wifi_nap; i++) {
+            int ry = WIFI_LIST_Y + i * (WIFI_ROW_H + WIFI_ROW_GAP);
+            if (y < ry || y >= ry + WIFI_ROW_H) continue;
+
+            struct wifi_ap *ap = &g_wifi_aps[i];
+            char saved[64];
+            wifi_read_saved_ssid(saved, sizeof(saved));
+
+            if (!ap->secured) {
+                wifi_draw_banner("Connecting to open AP...", C_YELLOW);
+                const char *argv[] = { "/sbin/wifi-up", "connect", ap->ssid, NULL };
+                int rc = run_cmd_argv(argv);
+                snprintf(g_wifi_msg, sizeof(g_wifi_msg), "%s: %.24s",
+                         rc == 0 ? "Connected" : "Connect failed", ap->ssid);
+                drain_touch(touch_fd);
+            } else if (saved[0] && !strcmp(saved, ap->ssid)) {
+                wifi_draw_banner("Connecting saved AP...", C_YELLOW);
+                const char *argv[] = { "/sbin/wifi-up", "reconnect", NULL };
+                int rc = run_cmd_argv(argv);
+                snprintf(g_wifi_msg, sizeof(g_wifi_msg), "%s: %.24s",
+                         rc == 0 ? "Connected" : "Connect failed", ap->ssid);
+                drain_touch(touch_fd);
+            } else {
+                snprintf(g_wifi_msg, sizeof(g_wifi_msg), "WPA: wifi-up connect \"%.16s\" <PSK>", ap->ssid);
+            }
+            draw_wifi();
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
 /* ---- 手势 ----
  * 阈值参考 Android 的经验值：点击容差 24px（约 5mm），
  * 滑动最小位移 120px，长按 600ms。
@@ -862,7 +1353,7 @@ static int dist_xy(int dx, int dy) {
 }
 
 /* 页序：手势左右滑动切换 */
-static const int g_page_order[] = { 0, 1, 2, 3, 4, 5, 6, 7 };   /* 按按钮 id 顺序 */
+static const int g_page_order[] = { 0, 1, 2, 3, 4, 5, 6, 7, 8 };   /* 按按钮 id 顺序 */
 #define NPAGES ((int)(sizeof(g_page_order)/sizeof(g_page_order[0])))
 static int g_page_pos = 0;                                       /* 当前页在 g_page_order 里的下标 */
 
@@ -895,6 +1386,7 @@ static void long_press(int x, int y) {
 
 static void run_action(int id) {
     g_page_bright = 0;              /* 先关掉，避免旧页面的条带误命中 */
+    g_page_wifi = 0;
     g_dragging = 0;                 /* 切页时结束任何进行中的拖动 */
     /* 点击按钮时同步页序位置，滑动才会从当前页继发 */
     for (int i = 0; i < NPAGES; i++) {
@@ -909,6 +1401,7 @@ static void run_action(int id) {
     case 5: do_touch();       break;
     case 6: do_log();         break;
     case 7: draw_bright(); g_page_bright = 1; break;
+    case 8: draw_wifi();   g_page_wifi = 1;   break;
     }
 }
 
@@ -950,6 +1443,7 @@ static int find_touch(char *path, size_t len) {
 static void sig(int s) { (void)s; g_run = 0; }
 
 int main(void) {
+    setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", 1);
     signal(SIGTERM, sig);
     signal(SIGINT, sig);
 
@@ -1029,7 +1523,8 @@ int main(void) {
                                  * 缩短到 30ms，只是给按钮高亮一点点可见时间。 */
                                 usleep(30000);
                             } else {
-                                bright_hit(origin_x, origin_y);
+                                if (!bright_hit(origin_x, origin_y))
+                                    wifi_hit(origin_x, origin_y, fd);
                             }
                         } else if (moved) {
                             /* 滑动：水平优先 */

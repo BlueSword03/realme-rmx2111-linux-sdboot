@@ -22,10 +22,10 @@ realme V5（RMX2111 / MT6853 / 天玑720）的 **SD 卡启动 Linux** 工具链�
 | 自制图形界面 + 状态栏 | ✅ v1 |
 | 背光调节 | ✅ 1..2047，DISPLAY 页可调 |
 | TTF 字体 | ✅ stb_truetype + DejaVuSans |
-| 电池/充电信息 | ✅ PD 3.0 5V/3A（15W）满血实测通过（本机单电芯 VOOC30 平台，原厂 ColorOS 亦锁定 5V/3A、OVP 5.8V；`battery/charge_now` 实为 VBUS mV，`battery/current_max` 为硬编码 2000） |
+| 电池/充电信息 | ✅ 电池页已显示真实 `VBAT`、`VBUS`（`battery/charge_now` mV）、`USB PD 3.0` 与带充放电正负号的 `Current`/`Power`（移除硬编码 `battery/current_max=2000`）；实测 PD 3.0 5V/3A（15W）满血通过（本机单电芯 VOOC30，原厂 ColorOS 亦锁定 5V/3A、OVP 5.8V） |
 | 日志查看 | ✅ 日志页读尾部 4KB |
 | 触摸手势 | ✅ 点击 / 水平滑动切页 / 长按 |
-| WiFi | ✅ 已打通（`wmt-init` + WMT/CONSYS 固件 + 内置 `gen4m`，无需重编内核；实测 5GHz 扫描、WPA2 连接、IPv4/IPv6 DHCP 全通） |
+| WiFi | ✅ 已打通且已接入 GUI 第 9 按钮 **WIFI** 交互面板（`wmt-init` + 16 个 WMT/CONSYS 固件 + 内置 `gen4m`，支持触摸开关 `WIFI ON/OFF`、自动/手动 `SCAN`、`RECONN` 一键重连、点击开放/已保存热点直连；实测 5GHz 扫描、WPA2 连接、IPv4/IPv6 DHCP 与反复开关全通） |
 | GPU 加速 | ❌ 无 musl 用户态 blob |
 
 ### 已知问题
@@ -45,7 +45,7 @@ realme V5（RMX2111 / MT6853 / 天玑720）的 **SD 卡启动 Linux** 工具链�
 
 | 程序 | 与归档二进制对比 | 说明 |
 |---|---|---|
-| `panel` | 已扩展 | 亮度页、电池页、日志页、手势、TTF 文字、批量发送 |
+| `panel` | 已扩展 | 亮度页、电池页（真实 VBUS + 充放电方向）、Wi-Fi 交互页、日志页、手势、TTF 文字、批量发送 |
 | `kms-display` | 已扩展 | `bright` 命令、TTF 渲染（`ttext`）、多行命令、未知命令日志 |
 | `statusd` | 已扩展 | 文字改走 `ttext`（大小巧合相同，字节不同） |
 | `kmsctl` | 字节完全相同 ✅ | 未受影响 |
@@ -115,7 +115,7 @@ linux_port-sdboot/
 ├── gfx/                    图形栈源码（全部静态 aarch64-musl）
 │   ├── build.sh            交叉编译全部程序
 │   ├── kms-display.c       常驻显示引擎（直写扫描缓冲 + page flip）
-│   ├── panel.c             触摸控制面板（含亮度页）
+│   ├── panel.c             触摸控制面板（含亮度页、电池页、Wi-Fi 交互页）
 │   ├── statusd.c           状态栏刷新守护
 │   ├── kmsctl.c            命令行绘图工具
 │   ├── tapd.c              触摸可视化
@@ -145,9 +145,11 @@ bash sdboot/mkalpine.sh --gui
 
 # 3. 设备内启动/连接 Wi-Fi（Alpine 需已装 iw 与 wpa_supplicant）
 # /sbin/wifi-up
-# /sbin/wifi-up connect "<SSID>" "<PSK>"
+# /sbin/wifi-up connect "<SSID>" "<PSK>"   # 自动保存至 /etc/wpa_supplicant.conf
+# /sbin/wifi-up reconnect                  # 重连已保存热点（面板 RECONN 按钮调用）
+# /sbin/wifi-up off                        # 停 wpa/udhcpc、down wlan0 并关射频
 
-# 3. 构建 boot.img（kernel/dtb 取自原厂备份，逐字节校验）
+# 4. 构建 boot.img（kernel/dtb 取自原厂备份，逐字节校验）
 bash sdboot/build.sh
 
 # 全量重建 rootfs（会清空，需显式确认）
@@ -265,6 +267,7 @@ kmsctl diag                                 # 回读显存诊断
 | 按键 | `/dev/input/event1`（mtk-kpd），VOL_DOWN=114 VOL_UP=115 POWER=116 |
 | USB 串口 | `/dev/ttyGS0` ↔ 宿主 `/dev/ttyACM0` |
 | USB 网络 | `rndis0` ↔ 宿主 `enx021122334466` |
+| Wi-Fi | `gen4m` 内置 + `wmt-init`（SoC `0x6853` / A-die `0x6631` / `3c_1` 固件）；`CFG_SUPPORT_PERSIST_NETDEV=1` 下关机不注销 `wlan0`，需以 `/proc/net/wlan/country` 判断射频真实开关；`/sys/class/firmware/timeout` 需设为 `1` |
 | GPU | `/dev/mali0` 存在，但无 musl 用户态 blob → 不可用 |
 | 内存 | 7579 MB 总量，空闲约 7400 MB |
 

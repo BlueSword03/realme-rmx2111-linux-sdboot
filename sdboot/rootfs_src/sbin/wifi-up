@@ -2,18 +2,62 @@
 # wifi-up - Bring up MT6853 Wi-Fi (CONSYS WMT + gen4m -> wlan0)
 #
 # Usage:
-#   wifi-up                 # start wmt-init daemon + power on Wi-Fi -> wlan0
-#   wifi-up status          # show wmt-init / wlan0 / dmesg summary
-#   wifi-up off             # power off Wi-Fi (echo 0 > /dev/wmtWifi)
-#   wifi-up connect SSID PSK # connect via wpa_supplicant + udhcpc (if installed)
+#   wifi-up                  # start wmt-init daemon + power on Wi-Fi -> wlan0
+#   wifi-up status           # show wmt-init / wlan0 / dmesg summary
+#   wifi-up off              # stop wpa/udhcpc and power off Wi-Fi
+#   wifi-up connect SSID [PSK] # connect via wpa_supplicant + udhcpc (saves config)
+#   wifi-up reconnect        # reconnect using saved /etc/wpa_supplicant.conf
+
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 LOG=/tmp/wmt-init.log
 READY=/tmp/wmt-init.ready
+WPA_CONF=/etc/wpa_supplicant.conf
+# MTK gen4m enables CFG_SUPPORT_PERSIST_NETDEV=1, so /sys/class/net/wlan0 stays
+# present even after Wi-Fi is powered off. /proc/net/wlan/country is created by
+# procCreateFsEntry() on wlanProbe() and removed by procRemoveProcfs() on wlanRemove().
+PROC_FLAG=/proc/net/wlan/country
+
+is_wifi_on() {
+    [ -e "$PROC_FLAG" ] && [ -e /sys/class/net/wlan0 ]
+}
+
+run_wpa_dhcp() {
+    local conf="$1"
+    if ! command -v wpa_supplicant >/dev/null 2>&1; then
+        echo "[wifi-up] ERROR: wpa_supplicant not installed (run: apk add wpa_supplicant iw)"
+        return 1
+    fi
+    killall wpa_supplicant 2>/dev/null || true
+    killall udhcpc 2>/dev/null || true
+    mkdir -p /var/run/wpa_supplicant
+    ip link set wlan0 up
+    wpa_supplicant -B -i wlan0 -c "$conf" || return 1
+
+    # Wait briefly for association before DHCP (up to 6s)
+    local i=0
+    while [ $i -lt 12 ]; do
+        if command -v iw >/dev/null 2>&1 && iw dev wlan0 link 2>/dev/null | grep -q '^Connected to '; then
+            break
+        fi
+        sleep 0.5
+        i=$((i + 1))
+    done
+
+    udhcpc -i wlan0 -n -q -t 10 || return 1
+    ip addr show wlan0
+    return 0
+}
 
 show_status() {
     echo "=== wmt-init ==="
     ps | grep '[w]mt-init' || echo "(not running)"
     [ -f "$READY" ] && cat "$READY"
+    if is_wifi_on; then
+        echo "radio: ON ($PROC_FLAG present)"
+    else
+        echo "radio: OFF ($PROC_FLAG absent)"
+    fi
     echo "=== devices ==="
     ls -l /dev/wmtdetect /dev/stpwmt /dev/wmtWifi 2>&1
     echo "=== net ==="
@@ -28,8 +72,17 @@ status)
     exit 0
     ;;
 off)
+    killall wpa_supplicant 2>/dev/null || true
+    killall udhcpc 2>/dev/null || true
+    ip link set wlan0 down 2>/dev/null || true
+    sleep 0.2
     if [ -c /dev/wmtWifi ]; then
         printf '0' > /dev/wmtWifi
+        i=0
+        while [ -e "$PROC_FLAG" ] && [ $i -lt 25 ]; do
+            sleep 0.2
+            i=$((i + 1))
+        done
         echo "[wifi-up] powered off Wi-Fi"
     else
         echo "[wifi-up] /dev/wmtWifi not present"
@@ -43,31 +96,38 @@ connect)
         echo "Usage: wifi-up connect <SSID> [PSK]"
         exit 1
     fi
-    [ -e /sys/class/net/wlan0 ] || "$0" up || exit 1
-    if ! command -v wpa_supplicant >/dev/null 2>&1; then
-        echo "[wifi-up] ERROR: wpa_supplicant not installed (run: apk add wpa_supplicant iw)"
+    is_wifi_on || "$0" up || exit 1
+    {
+        printf 'ctrl_interface=/var/run/wpa_supplicant\n'
+        printf 'network={\n'
+        printf '    ssid="%s"\n' "$SSID"
+        if [ -n "$PSK" ]; then
+            printf '    psk="%s"\n' "$PSK"
+        else
+            printf '    key_mgmt=NONE\n'
+        fi
+        printf '}\n'
+    } > "$WPA_CONF"
+    chmod 600 "$WPA_CONF" 2>/dev/null || true
+    cp "$WPA_CONF" /tmp/wpa.conf 2>/dev/null || true
+    run_wpa_dhcp "$WPA_CONF"
+    exit $?
+    ;;
+reconnect)
+    CONF=""
+    if [ -f "$WPA_CONF" ]; then
+        CONF="$WPA_CONF"
+    elif [ -f /tmp/wpa.conf ]; then
+        cp /tmp/wpa.conf "$WPA_CONF" 2>/dev/null || true
+        chmod 600 "$WPA_CONF" 2>/dev/null || true
+        CONF=/tmp/wpa.conf
+    else
+        echo "[wifi-up] ERROR: no saved config ($WPA_CONF)"
         exit 1
     fi
-    killall wpa_supplicant 2>/dev/null
-    killall udhcpc 2>/dev/null
-    cat > /tmp/wpa.conf <<EOF
-ctrl_interface=/var/run/wpa_supplicant
-network={
-    ssid="$SSID"
-EOF
-    if [ -n "$PSK" ]; then
-        printf '    psk="%s"\n' "$PSK" >> /tmp/wpa.conf
-    else
-        printf '    key_mgmt=NONE\n' >> /tmp/wpa.conf
-    fi
-    printf '}\n' >> /tmp/wpa.conf
-    mkdir -p /var/run/wpa_supplicant
-    ip link set wlan0 up
-    wpa_supplicant -B -i wlan0 -c /tmp/wpa.conf
-    sleep 2
-    udhcpc -i wlan0 -n -q -t 10
-    ip addr show wlan0
-    exit 0
+    is_wifi_on || "$0" up || exit 1
+    run_wpa_dhcp "$CONF"
+    exit $?
     ;;
 esac
 
@@ -97,9 +157,9 @@ if [ ! -c /dev/wmtWifi ]; then
     exit 1
 fi
 
-if [ -e /sys/class/net/wlan0 ]; then
+if is_wifi_on; then
     ip link set wlan0 up 2>/dev/null
-    echo "[wifi-up] wlan0 already present and UP"
+    echo "[wifi-up] wlan0 already ON and UP"
     ip link show wlan0
     exit 0
 fi
@@ -110,18 +170,19 @@ if ! printf '1' > /dev/wmtWifi; then
 fi
 
 i=0
-while [ ! -e /sys/class/net/wlan0 ] && [ $i -lt 75 ]; do
+while ! is_wifi_on && [ $i -lt 75 ]; do
     sleep 0.2
     i=$((i + 1))
 done
 
-if [ -e /sys/class/net/wlan0 ]; then
+if is_wifi_on; then
+    sleep 0.3
     ip link set wlan0 up 2>/dev/null
     echo "[wifi-up] SUCCESS: wlan0 is UP!"
     ip link show wlan0
     exit 0
 else
-    echo "[wifi-up] ERROR: wlan0 did not appear within 10s"
+    echo "[wifi-up] ERROR: wlan0 did not power on within 15s"
     echo "--- wmt-init.log ---"
     cat "$LOG"
     echo "--- dmesg (wmt/wlan) ---"
