@@ -1,0 +1,183 @@
+#!/bin/sh
+# Start XFCE4 desktop on RMX2111 via Xvfb + x11-kms-bridge (zero MTK DRM black-screen risk).
+#
+# Usage:
+#   start-xfce                  # Portrait 1080x2400 (default, 2x HiDPI -> 540x1200 logical)
+#   start-xfce --landscape      # Landscape 2400x1080 (rotate 90 CW)
+#   start-xfce --landscape-ccw  # Landscape 2400x1080 (rotate 270 CCW)
+#   start-xfce --toggle-rotate  # Flip between portrait and landscape
+set -u
+
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export HOME="/root"
+export LANG="C.UTF-8"
+
+MODE_FILE="/tmp/desktop-mode"
+BRIDGE="/opt/kms/x11-kms-bridge"
+DISP=":0"
+ROT=0
+
+case "${1:-}" in
+    --landscape|-l|--rot90)
+        ROT=90
+        ;;
+    --landscape-ccw|--rot270)
+        ROT=270
+        ;;
+    --toggle-rotate)
+        if [ -f "$MODE_FILE" ] && grep -q '^rot=0$' "$MODE_FILE" 2>/dev/null; then
+            ROT=90
+        else
+            ROT=0
+        fi
+        ;;
+    --portrait|-p|"")
+        ROT=0
+        ;;
+    *)
+        echo "Usage: $0 [--portrait|--landscape|--landscape-ccw|--toggle-rotate]"
+        exit 1
+        ;;
+esac
+
+if [ "$ROT" -eq 0 ]; then
+    W=1080; H=2400
+else
+    W=2400; H=1080
+fi
+
+# 1. Verify kms-display with SHM fb support is running (never touch/kill kms-display!)
+if [ ! -S /tmp/kms-fb.sock ]; then
+    echo "[xfce] ERROR: /tmp/kms-fb.sock not found!"
+    echo "[xfce] The running kms-display does not support SHM blit yet."
+    echo "[xfce] Make sure the updated /opt/kms/kms-display is installed and reboot once."
+    exit 1
+fi
+
+for bin in Xvfb startxfce4 "$BRIDGE"; do
+    if ! command -v "$bin" >/dev/null 2>&1 && [ ! -x "$bin" ]; then
+        echo "[xfce] ERROR: missing $bin"
+        exit 1
+    fi
+done
+
+# 2. Pause panel/statusd cleanly via desktop-mode lockfile
+printf 'rot=%d\n' "$ROT" > "$MODE_FILE"
+pkill -x panel 2>/dev/null || killall panel 2>/dev/null || true
+pkill -x statusd 2>/dev/null || killall statusd 2>/dev/null || true
+
+# 3. Stop any previous Xvfb / bridge / XFCE session cleanly
+pkill -x x11-kms-bridge 2>/dev/null || true
+pkill -x onboard 2>/dev/null || true
+pkill -x xfce4-session 2>/dev/null || true
+pkill -x Xvfb 2>/dev/null || true
+sleep 0.5
+rm -f /tmp/.X0-lock /tmp/.X11-unix/X0
+
+# 4. Seed XFCE4 2x HiDPI + non-composited fast config (first run only)
+XFCONF_DIR="/root/.config/xfce4/xfconf/xfce-perchannel-xml"
+mkdir -p "$XFCONF_DIR" /root/Desktop /root/.config/autostart
+
+if [ ! -f "$XFCONF_DIR/xsettings.xml" ]; then
+    cat > "$XFCONF_DIR/xsettings.xml" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<channel name="xsettings" version="1.0">
+  <property name="Gdk" type="empty">
+    <property name="WindowScalingFactor" type="int" value="2"/>
+  </property>
+  <property name="Xft" type="empty">
+    <property name="DPI" type="int" value="96"/>
+    <property name="Antialias" type="int" value="1"/>
+    <property name="Hinting" type="int" value="1"/>
+    <property name="HintStyle" type="string" value="hintslight"/>
+  </property>
+</channel>
+EOF
+fi
+
+if [ ! -f "$XFCONF_DIR/xfwm4.xml" ]; then
+    cat > "$XFCONF_DIR/xfwm4.xml" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<channel name="xfwm4" version="1.0">
+  <property name="general" type="empty">
+    <property name="use_compositing" type="bool" value="false"/>
+    <property name="theme" type="string" value="Default-xhdpi"/>
+    <property name="title_font" type="string" value="Sans Bold 10"/>
+  </property>
+</channel>
+EOF
+fi
+
+# Touch-friendly Desktop shortcuts
+cat > /root/Desktop/Keyboard.desktop <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=Keyboard (Onboard)
+Comment=Toggle virtual keyboard
+Exec=sh -c "pgrep -x onboard >/dev/null && pkill -x onboard || onboard &"
+Icon=input-keyboard
+Terminal=false
+EOF
+
+cat > /root/Desktop/Rotate-Screen.desktop <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=Rotate Screen
+Comment=Switch Portrait / Landscape
+Exec=/sbin/start-xfce --toggle-rotate
+Icon=object-rotate-right
+Terminal=false
+EOF
+
+cat > /root/Desktop/Back-to-Panel.desktop <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=Back to Panel
+Comment=Return to RMX2111 3x3 Control Panel
+Exec=/sbin/stop-xfce
+Icon=system-log-out
+Terminal=false
+EOF
+chmod +x /root/Desktop/*.desktop
+
+# 5. Start Xvfb
+echo "[xfce] starting Xvfb ${DISP} (${W}x${H}x24, rot=${ROT}) ..."
+Xvfb "$DISP" -screen 0 "${W}x${H}x24" -ac \
+    +extension MIT-SHM +extension XTEST +extension DAMAGE +extension XFIXES \
+    -nolisten tcp >/tmp/xvfb.log 2>&1 &
+
+i=0
+while [ ! -S /tmp/.X11-unix/X0 ] && [ $i -lt 50 ]; do
+    sleep 0.1
+    i=$((i + 1))
+done
+if [ ! -S /tmp/.X11-unix/X0 ]; then
+    echo "[xfce] ERROR: Xvfb failed to start (see /tmp/xvfb.log)"
+    cat /tmp/xvfb.log
+    exit 1
+fi
+
+# 6. Start x11-kms-bridge (display + touch)
+echo "[xfce] starting x11-kms-bridge (rot=${ROT}, fps=30) ..."
+"$BRIDGE" -d "$DISP" -r "$ROT" -f 30 >/tmp/x11-bridge.log 2>&1 &
+sleep 0.4
+
+# 7. Launch XFCE4 session (with dbus-run-session)
+export DISPLAY="$DISP"
+export XDG_RUNTIME_DIR="/run/user/0"
+mkdir -p "$XDG_RUNTIME_DIR"
+chmod 0700 "$XDG_RUNTIME_DIR"
+
+echo "[xfce] starting XFCE4 session ..."
+nohup dbus-run-session -- startxfce4 >/tmp/xfce4.log 2>&1 </dev/null &
+
+# Launch onboard virtual keyboard after XFCE settles (if installed)
+if command -v onboard >/dev/null 2>&1; then
+    (
+        sleep 5
+        DISPLAY="$DISP" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" nohup onboard >/tmp/onboard.log 2>&1 </dev/null &
+    ) &
+fi
+
+echo "[xfce] STARTED (${W}x${H}, rot=${ROT}). Logs: /tmp/xvfb.log /tmp/x11-bridge.log /tmp/xfce4.log"
+echo "[xfce] Run 'stop-xfce' anytime to switch back to the 3x3 control panel."

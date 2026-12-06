@@ -142,9 +142,13 @@ overlay() {
     done
     [[ -f "$GFX/wmt-init" ]] && install -m 0755 "$GFX/wmt-init" "$RFS/sbin/wmt-init"
 
-    # Debian 专属 /init 与 firstboot 脚本
+    # Debian 专属 /init、firstboot 与 XFCE 桌面启停脚本
     install -m 0755 "$DSRC/init" "$RFS/init"
     install -m 0755 "$DSRC/sbin/debian-firstboot" "$RFS/sbin/debian-firstboot"
+    for f in start-xfce stop-xfce reboot poweroff; do
+        [[ -f "$DSRC/sbin/$f" ]] && install -m 0755 "$DSRC/sbin/$f" "$RFS/sbin/$f"
+    done
+    [[ -f "$REPO/gfx/x11-kms-bridge.c" ]] && install -m 0644 "$REPO/gfx/x11-kms-bridge.c" "$RFS/opt/kms/x11-kms-bridge.c"
 
     # CONSYS/WMT + gen4m Wi-Fi 固件
     for fw in "$REPO"/gfx/firmware/WIFI_RAM_CODE_* "$REPO"/gfx/firmware/soc2_0_*_hdr.bin "$REPO"/gfx/firmware/*.cfg; do

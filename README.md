@@ -14,6 +14,7 @@ realme V5（RMX2111 / MT6853 / 天玑720）的 **SD 卡启动 Linux** 工具链�
 | 4.14.186 内核启动 | ✅ 复用机内 `4.14.186-by-sanba-coolapk@sanba #7`（含 KVM/容器/CONSYS），kernel/dtb 逐字节未二次修改 |
 | SD 卡 ext4 rootfs（loop 挂载 + switch_root） | ✅ |
 | Alpine Linux 3.20 (musl aarch64) | ✅ |
+| Debian 12 (`bookworm`, `arm64`) + SSH + XFCE 4.18 桌面 | ✅ `debian` 分支已实机点亮（`Xvfb` + `x11-kms-bridge` 复用 `kms-display` `/tmp/kms-fb.sock` 脏矩形直刷 + `evdev` 触摸直通 + `onboard` 虚拟键盘 + 2x HiDPI，免疫 MTK DRM 黑屏且支持与九宫格面板无缝切换） |
 | Python 3.12 | ✅ |
 | USB CDC-ACM 串口终端 | ✅ |
 | USB RNDIS 网络 + apk 联网 | ✅ |
@@ -46,7 +47,7 @@ realme V5（RMX2111 / MT6853 / 天玑720）的 **SD 卡启动 Linux** 工具链�
 | 程序 | 与归档二进制对比 | 说明 |
 |---|---|---|
 | `panel` | 已扩展 | 亮度页、电池页（真实 VBUS + 充放电方向）、Wi-Fi 交互页、日志页、手势、TTF 文字、批量发送 |
-| `kms-display` | 已扩展 | `bright` 命令、TTF 渲染（`ttext`）、多行命令、未知命令日志 |
+| `kms-display` | 已扩展 | `bright` 命令、TTF 渲染（`ttext`）、多行命令、未知命令日志、独立 `SOCK_DGRAM` 共享显存直刷通道（`/tmp/kms-fb.sock` + `/dev/shm/kms_fb.raw`，供 X11 桌面桥接使用） |
 | `statusd` | 已扩展 | 文字改走 `ttext`（大小巧合相同，字节不同） |
 | `kmsctl` | 字节完全相同 ✅ | 未受影响 |
 | `tapd` | 字节完全相同 ✅ | 未受影响 |
@@ -101,6 +102,8 @@ linux_port-sdboot/
 ├── sdboot/                 启动链与 rootfs 构建
 │   ├── build.sh            构建 boot.img（含 kernel/dtb 逐字节校验）
 │   ├── mkalpine.sh         Alpine rootfs（--build 全量 / --gui 只更新图形栈）
+│   ├── mkdebian.sh         Debian 12 (bookworm arm64) rootfs 构建脚本（含 XFCE 桌面与 reboot/poweroff 包装）
+│   ├── debian_src/         Debian /init、debian-firstboot、start-xfce/stop-xfce、reboot/poweroff
 │   ├── mkrootfs.sh         busybox 构建的 ext4 rootfs
 │   ├── flash.sh            刷入 / 回滚 / 状态 / 读日志
 │   ├── rndis-host.sh       宿主机 USB 网络配置
@@ -114,7 +117,8 @@ linux_port-sdboot/
 │
 ├── gfx/                    图形栈源码（全部静态 aarch64-musl）
 │   ├── build.sh            交叉编译全部程序
-│   ├── kms-display.c       常驻显示引擎（直写扫描缓冲 + page flip）
+│   ├── kms-display.c       常驻显示引擎（直写扫描缓冲 + /tmp/kms-fb.sock 共享内存直刷）
+│   ├── x11-kms-bridge.c    X11(Xvfb) -> kms-display 脏矩形桥接 + evdev 多点触摸直通（支持旋转）
 │   ├── panel.c             触摸控制面板（含亮度页、电池页、Wi-Fi 交互页）
 │   ├── statusd.c           状态栏刷新守护
 │   ├── kmsctl.c            命令行绘图工具

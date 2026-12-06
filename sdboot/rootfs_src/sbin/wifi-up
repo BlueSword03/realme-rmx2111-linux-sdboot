@@ -22,6 +22,10 @@ is_wifi_on() {
     [ -e "$PROC_FLAG" ] && [ -e /sys/class/net/wlan0 ]
 }
 
+has_wmt() {
+    pidof wmt-init >/dev/null 2>&1 || ps -ef 2>/dev/null | grep -q '[w]mt-init' || ps 2>/dev/null | grep -q '[w]mt-init'
+}
+
 run_wpa_dhcp() {
     local conf="$1"
     if ! command -v wpa_supplicant >/dev/null 2>&1; then
@@ -59,7 +63,7 @@ run_wpa_dhcp() {
 
 show_status() {
     echo "=== wmt-init ==="
-    ps | grep '[w]mt-init' || echo "(not running)"
+    (ps -ef 2>/dev/null || ps) | grep '[w]mt-init' || echo "(not running)"
     [ -f "$READY" ] && cat "$READY"
     if is_wifi_on; then
         echo "radio: ON ($PROC_FLAG present)"
@@ -141,7 +145,7 @@ reconnect)
 esac
 
 # ---- up ----
-if ! ps | grep -q '[w]mt-init'; then
+if ! has_wmt; then
     rm -f "$READY"
     echo "[wifi-up] starting /sbin/wmt-init -> $LOG"
     /sbin/wmt-init > "$LOG" 2>&1 &

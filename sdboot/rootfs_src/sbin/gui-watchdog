@@ -26,6 +26,12 @@ fi
 
 rm -f "$DEAD_FLAG"
 
+# Desktop mode (XFCE4 via x11-kms-bridge) intentionally stops panel/statusd
+# so they don't compete for /dev/input/event2 or draw over the desktop.
+if [ -f /tmp/desktop-mode ]; then
+    exit 0
+fi
+
 if ! pidof panel >/dev/null 2>&1; then
     echo "[wdt] panel gone, restarting"
     /opt/kms/panel >/tmp/panel.log 2>&1 &

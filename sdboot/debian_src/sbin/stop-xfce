@@ -1,0 +1,24 @@
+#!/bin/sh
+# Stop XFCE4 + Xvfb + x11-kms-bridge and seamlessly return to the RMX2111 3x3 control panel.
+# Never kills kms-display (DRM CRTC stays intact, zero black-screen risk).
+set -u
+
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+echo "[xfce] stopping desktop session ..."
+pkill -x onboard 2>/dev/null || true
+pkill -x xfce4-session 2>/dev/null || true
+pkill -x xfwm4 2>/dev/null || true
+pkill -x xfce4-panel 2>/dev/null || true
+pkill -x xfdesktop 2>/dev/null || true
+pkill -x x11-kms-bridge 2>/dev/null || true
+sleep 0.4
+pkill -x Xvfb 2>/dev/null || true
+sleep 0.3
+rm -f /tmp/.X0-lock /tmp/.X11-unix/X0 /dev/shm/kms_fb.raw /tmp/desktop-mode
+
+echo "[xfce] restoring 3x3 control panel ..."
+if [ -x /sbin/start-gui ]; then
+    /sbin/start-gui
+fi
+echo "[xfce] done."

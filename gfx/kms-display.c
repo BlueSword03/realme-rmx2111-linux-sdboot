@@ -470,6 +470,122 @@ static void handle_cmd(const char *cmd) {
     }
 }
 
+/* ---- 共享内存帧缓冲直刷 (/tmp/kms-fb.sock + /dev/shm/kms_fb.raw) ----
+ * 供 X11/Wayland 桥接进程把 1080x2400 XRGB8888 桌面画面高效刷入 g_fb：
+ *   - 走独立 SOCK_DGRAM socket，零连接开销、空闲时 0% CPU
+ *   - 完全不影响原有 /tmp/kms.sock 协议（panel / statusd / kmsctl 保持兼容）
+ *   - 永不触碰 DRM CRTC/FB 生命周期，桌面崩溃或重启绝不会触发 MTK 黑屏
+ */
+#define KMS_FB_SOCK     "/tmp/kms-fb.sock"
+#define KMS_FB_SHM_PATH "/dev/shm/kms_fb.raw"
+#define KMS_FB_MAGIC    0x4B4D5342u /* "KMSB" */
+#define KMS_FB_CMD_BLIT   0u
+#define KMS_FB_CMD_DETACH 1u
+
+struct kms_fb_msg {
+    uint32_t magic;
+    uint32_t cmd;
+    int32_t  x;
+    int32_t  y;
+    int32_t  w;
+    int32_t  h;
+};
+
+static void *fb_thread(void *arg) {
+    (void)arg;
+    unlink(KMS_FB_SOCK);
+
+    int srv = socket(AF_UNIX, SOCK_DGRAM, 0);
+    if (srv < 0) {
+        fprintf(stderr, "kms: fb_thread socket failed: %s\n", strerror(errno));
+        return NULL;
+    }
+
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, KMS_FB_SOCK, sizeof(addr.sun_path) - 1);
+
+    if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        fprintf(stderr, "kms: fb_thread bind failed: %s\n", strerror(errno));
+        close(srv);
+        return NULL;
+    }
+    chmod(KMS_FB_SOCK, 0666);
+
+    int shm_fd = -1;
+    uint32_t *shm_buf = NULL;
+    size_t shm_size = 0;
+    const size_t need_size = (size_t)g_w * (size_t)g_h * 4u;
+    const int dst_stride = g_pitch / 4;
+
+    while (g_running) {
+        struct timeval tv = {1, 0};
+        fd_set fds;
+        FD_ZERO(&fds);
+        FD_SET(srv, &fds);
+        if (select(srv + 1, &fds, NULL, NULL, &tv) <= 0) continue;
+
+        struct kms_fb_msg msg;
+        ssize_t n = recv(srv, &msg, sizeof(msg), 0);
+        if (n != (ssize_t)sizeof(msg) || msg.magic != KMS_FB_MAGIC) continue;
+
+        if (msg.cmd == KMS_FB_CMD_DETACH) {
+            if (shm_buf) { munmap(shm_buf, shm_size); shm_buf = NULL; shm_size = 0; }
+            if (shm_fd >= 0) { close(shm_fd); shm_fd = -1; }
+            fprintf(stderr, "kms: shm detached\n");
+            continue;
+        }
+
+        if (msg.cmd != KMS_FB_CMD_BLIT || !g_fb) continue;
+
+        if (!shm_buf) {
+            shm_fd = open(KMS_FB_SHM_PATH, O_RDONLY);
+            if (shm_fd < 0) continue;
+            struct stat st;
+            if (fstat(shm_fd, &st) < 0 || (size_t)st.st_size < need_size) {
+                close(shm_fd);
+                shm_fd = -1;
+                continue;
+            }
+            void *p = mmap(NULL, need_size, PROT_READ, MAP_SHARED, shm_fd, 0);
+            if (p == MAP_FAILED) {
+                close(shm_fd);
+                shm_fd = -1;
+                continue;
+            }
+            shm_buf = (uint32_t *)p;
+            shm_size = need_size;
+            fprintf(stderr, "kms: shm attached (%s, %zu bytes)\n", KMS_FB_SHM_PATH, shm_size);
+        }
+
+        int x = msg.x, y = msg.y, w = msg.w, h = msg.h;
+        if (w <= 0 || h <= 0) { x = 0; y = 0; w = g_w; h = g_h; }
+        if (x < 0) { w += x; x = 0; }
+        if (y < 0) { h += y; y = 0; }
+        if (x + w > g_w) w = g_w - x;
+        if (y + h > g_h) h = g_h - y;
+        if (w <= 0 || h <= 0) continue;
+
+        if (x == 0 && w == g_w && dst_stride == g_w) {
+            memcpy(g_fb + (size_t)y * g_w, shm_buf + (size_t)y * g_w, (size_t)h * g_w * 4u);
+        } else {
+            size_t row_bytes = (size_t)w * 4u;
+            for (int row = y; row < y + h; row++) {
+                memcpy(g_fb + (size_t)row * dst_stride + x,
+                       shm_buf + (size_t)row * g_w + x,
+                       row_bytes);
+            }
+        }
+    }
+
+    if (shm_buf) munmap(shm_buf, shm_size);
+    if (shm_fd >= 0) close(shm_fd);
+    close(srv);
+    unlink(KMS_FB_SOCK);
+    return NULL;
+}
+
 /* ---- socket 服务：一次服务一个连接 ---- */
 static void *socket_thread(void *arg) {
     (void)arg;
@@ -673,8 +789,9 @@ int main(int argc, char **argv) {
         setsid();
     }
 
-    pthread_t th;
+    pthread_t th, fb_th;
     pthread_create(&th, NULL, socket_thread, NULL);
+    pthread_create(&fb_th, NULL, fb_thread, NULL);
 
     /* 主循环：保持 CRTC 不被回收 */
     while (g_running) pause();
