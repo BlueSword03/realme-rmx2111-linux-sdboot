@@ -1284,9 +1284,17 @@ int main(void) {
     logmsg("--- SD PROBE ---");
     logmsg("devtmpfs_ok=%d", devtmpfs_ok);
 
-    /* 等待 SD 设备节点出现（驱动异步探测，可能晚于 init） */
+    /* 等待 SD 设备节点与分区表就绪（驱动异步探测，可能晚于 init；
+     * /dev/mmcblk0 出现后内核仍需短暂时间扫分区表创建 mmcblk0p1，避免竞态） */
     for (int w = 0; w < 40; w++) {
-        if (exists("/dev/mmcblk0")) break;
+        if (exists("/dev/mmcblk0p1")) break;
+        if (exists("/dev/mmcblk0")) {
+            for (int p = 0; p < 20; p++) {
+                if (exists("/dev/mmcblk0p1")) break;
+                usleep(100000);
+            }
+            break;
+        }
         if (w % 10 == 0) logmsg("wait mmcblk0 %d", w);
         usleep(250000);
     }

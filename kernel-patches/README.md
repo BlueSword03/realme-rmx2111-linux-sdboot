@@ -69,6 +69,16 @@ typedef int vm_fault_t;
 
 ---
 
+## 4. `selection.c` 重复定义 `set_selection`（开启 `CONFIG_VT=y` 时）
+
+**文件**：`drivers/tty/vt/selection.c`
+
+**原因**：上游合并 CVE-2020-8648（加 `sel_lock` 互斥锁）时误保留了下方旧版无锁的 `set_selection()`；原厂 Android 默认 `CONFIG_VT=n` 未编译该文件，开启 `CONFIG_VT=y` 后会报 `error: redefinition of 'set_selection'`。
+
+**改法**：保留带 `mutex_lock(&sel_lock)` 的新版 `set_selection()`（第 338–349 行），删除其后重复的无锁 `set_selection()` 定义（原第 351–361 行）。
+
+---
+
 ## 应用方式
 
 改动很小，直接改文件即可，不值得维护 patch 文件。改完确认：
