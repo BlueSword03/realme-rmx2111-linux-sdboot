@@ -1,0 +1,116 @@
+#!/bin/sh
+# RMX2111 Debian 12 (bookworm) stage-2 init (exec'd by init.c as PID 1).
+#
+# Boot flow:
+#   1. Mount pseudo filesystems (/proc, /sys, /dev, /dev/pts, /dev/shm, /run, /tmp)
+#   2. Configure USB RNDIS (192.168.42.2/24 -> gw 192.168.42.1)
+#   3. Start kms-display early (DRM CRTC rule: must never exit)
+#   4. On first boot only: run native ARM64 `debootstrap --second-stage`
+#      and `/sbin/debian-firstboot` (SSH keys/config, apt mirror, root password)
+#   5. Start dbus, sshd, panel, statusd, and enter PID 1 watchdog loop
+
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export HOME="/root"
+export LANG="C.UTF-8"
+
+# ---- 1. Pseudo filesystems ----
+mount -t proc     proc     /proc     2>/dev/null
+mount -t sysfs    sysfs    /sys      2>/dev/null
+mount -t devtmpfs devtmpfs /dev      2>/dev/null
+mkdir -p /dev/pts /dev/shm /run /tmp /var/run
+mount -t devpts   devpts   /dev/pts  2>/dev/null
+mount -t tmpfs    -o mode=1777 tmpfs /dev/shm 2>/dev/null
+mount -t tmpfs    -o mode=0755 tmpfs /run     2>/dev/null
+if ! grep -q ' /tmp ' /proc/mounts 2>/dev/null; then
+    mount -t tmpfs -o mode=1777 tmpfs /tmp 2>/dev/null
+fi
+
+hostname -F /etc/hostname 2>/dev/null || hostname rmx2111-debian 2>/dev/null
+
+# ---- 2. USB RNDIS network ----
+IP_BIN="$(command -v ip 2>/dev/null || echo '/bin/busybox ip')"
+$IP_BIN link set lo up 2>/dev/null
+for d in rndis0 usb0; do
+    [ -e "/sys/class/net/$d" ] || continue
+    $IP_BIN link set "$d" up 2>/dev/null
+    $IP_BIN addr add 192.168.42.2/24 dev "$d" 2>/dev/null
+    $IP_BIN route add default via 192.168.42.1 2>/dev/null
+    echo "[debian-init] $d configured (192.168.42.2/24)"
+done
+if [ ! -s /etc/resolv.conf ]; then
+    printf 'nameserver 223.5.5.5\nnameserver 119.29.29.29\nnameserver 8.8.8.8\n' > /etc/resolv.conf
+fi
+
+has_proc() {
+    pidof "$1" >/dev/null 2>&1 || /bin/busybox pidof "$1" >/dev/null 2>&1
+}
+
+# ---- 3. Start kms-display early (must stay alive forever) ----
+if [ -e /dev/dri/card0 ] && [ -x /opt/kms/kms-display ]; then
+    if ! has_proc kms-display; then
+        rm -f /tmp/kms.sock
+        /opt/kms/kms-display >/tmp/kms-display.log 2>&1 &
+        sleep 2
+    fi
+fi
+
+# ---- 4. First-boot native debootstrap --second-stage ----
+if [ -d /debootstrap ]; then
+    echo "[debian-init] FIRST BOOT: running /debootstrap/debootstrap --second-stage ..."
+    if [ -x /opt/kms/kmsctl ] && [ -S /tmp/kms.sock ]; then
+        /opt/kms/kmsctl raw "clear 0D1117" 2>/dev/null
+        /opt/kms/kmsctl raw "rect 0 0 1080 120 1F6FEB" 2>/dev/null
+        /opt/kms/kmsctl raw "ttext 50 30 40 FFFFFF RMX2111 DEBIAN 12" 2>/dev/null
+        /opt/kms/kmsctl raw "ttext 60 220 36 3FB950 First boot: configuring Debian..." 2>/dev/null
+        /opt/kms/kmsctl raw "ttext 60 300 28 8B949E Running debootstrap --second-stage" 2>/dev/null
+        /opt/kms/kmsctl raw "ttext 60 360 28 8B949E Please wait ~30-90s (do not power off)" 2>/dev/null
+        /opt/kms/kmsctl raw "ttext 60 440 24 8B949E Log: /tmp/debian-firstboot.log" 2>/dev/null
+    fi
+
+    if /debootstrap/debootstrap --second-stage >/tmp/debian-firstboot.log 2>&1; then
+        echo "[debian-init] debootstrap --second-stage OK"
+    else
+        echo "[debian-init] ERROR: debootstrap --second-stage failed! See /tmp/debian-firstboot.log"
+        tail -n 30 /tmp/debian-firstboot.log 2>/dev/null
+    fi
+fi
+
+if [ ! -f /etc/.debian-ready ] && [ -x /sbin/debian-firstboot ]; then
+    echo "[debian-init] running /sbin/debian-firstboot ..."
+    /sbin/debian-firstboot >>/tmp/debian-firstboot.log 2>&1
+fi
+
+# ---- 5. System services (dbus + sshd) ----
+if [ -x /usr/bin/dbus-daemon ]; then
+    mkdir -p /run/dbus
+    rm -f /run/dbus/pid
+    /usr/bin/dbus-daemon --system --fork 2>/dev/null || true
+fi
+
+start_sshd() {
+    if [ -x /usr/sbin/sshd ] && ! has_proc sshd; then
+        mkdir -p /run/sshd
+        chmod 0755 /run/sshd
+        if [ ! -f /etc/ssh/ssh_host_ed25519_key ] && [ -x /usr/bin/ssh-keygen ]; then
+            /usr/bin/ssh-keygen -A >/dev/null 2>&1 || true
+        fi
+        /usr/sbin/sshd -E /tmp/sshd.log 2>/dev/null && echo "[debian-init] sshd started (port 22)"
+    fi
+}
+start_sshd
+
+# ---- 6. Touch control panel (Phase 1 UI) ----
+if [ -x /sbin/start-gui ]; then
+    /sbin/start-gui
+fi
+
+# ---- 7. PID 1 watchdog hold loop ----
+if [ -e /dev/ttyGS0 ]; then
+    while true; do
+        [ -x /sbin/gui-watchdog ] && /bin/sh /sbin/gui-watchdog >/dev/null 2>&1
+        start_sshd >/dev/null 2>&1
+        sleep 30
+    done
+fi
+
+exec /bin/bash -i 2>/dev/null || exec /bin/sh -i

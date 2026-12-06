@@ -1,0 +1,211 @@
+#!/usr/bin/env bash
+# ============================================================================
+# 构建 RMX2111 SD-Boot Debian 12 (bookworm, arm64) rootfs 镜像
+#
+# 架构说明（无需 qemu-user-static，无需宿主机 sudo，零 UFS 写入）：
+#   1. 宿主机用 fakeroot + debootstrap --arch=arm64 --foreign --variant=minbase
+#      下载并解包 Debian 12 bookworm 基础系统 + SSH/Wi-Fi 工具包
+#   2. 注入本仓库静态图形栈 (kms-display/panel/statusd/kmsctl/tapd)、
+#      静态 wmt-init、16 个 CONSYS/Wi-Fi 固件、wifi-up 以及 Debian /init
+#   3. 用 mkfs.ext4 -d（4.14 兼容特性）打包为 2560 MB ext4 镜像 + .gz 压缩包
+#   4. 手机首次启动时，/init 在真机 ARM64 上自动运行 debootstrap --second-stage
+#      与 /sbin/debian-firstboot，完成后自动拉起 sshd (22) 与触摸面板
+#
+# 用法:
+#   bash sdboot/mkdebian.sh --stage1    仅执行 debootstrap --foreign
+#   bash sdboot/mkdebian.sh --overlay   仅更新 RMX2111 图形栈/固件/启动脚本
+#   bash sdboot/mkdebian.sh --image     仅重新打包 debian.ext4 (+ .gz)
+#   bash sdboot/mkdebian.sh --all       全流程（默认）
+# ============================================================================
+set -uo pipefail
+
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SDDIR="$REPO/sdboot"
+OUT="$SDDIR/out"
+RFS="$OUT/debian_rootfs"
+FSTATE="$OUT/.debian_fakeroot.state"
+IMG="$OUT/debian.ext4"
+IMG_GZ="$OUT/debian.ext4.gz"
+
+SUITE="${SUITE:-bookworm}"
+MIRROR="${MIRROR:-https://mirrors.tuna.tsinghua.edu.cn/debian}"
+SIZE_MB="${SIZE_MB:-2560}"
+FAKEROOT="${FAKEROOT:-fakeroot-tcp}"
+
+# Phase 1 基础包：确保串口 busybox、SSH、Wi-Fi、DHCP、网络诊断、dbus、sudo 开箱即用
+PKGS=(
+    busybox-static
+    openssh-server
+    wpasupplicant
+    iw
+    iproute2
+    isc-dhcp-client
+    psmisc
+    ca-certificates
+    curl
+    wget
+    iputils-ping
+    net-tools
+    dnsutils
+    sudo
+    nano
+    less
+    htop
+    procps
+    locales
+    dbus
+    kmod
+    usbutils
+    tzdata
+)
+
+c_red=$'\033[31m'; c_grn=$'\033[32m'; c_blu=$'\033[34m'; c_bold=$'\033[1m'; c_off=$'\033[0m'
+say() { printf '\n%s=== %s ===%s\n' "$c_blu$c_bold" "$*" "$c_off"; }
+ok()  { printf '  %s✓%s %s\n' "$c_grn" "$c_off" "$*"; }
+err() { printf '  %s✗%s %s\n' "$c_red" "$c_off" "$*" >&2; }
+die() { err "$*"; exit 1; }
+
+check_tools() {
+    for t in debootstrap "$FAKEROOT" mkfs.ext4 e2fsck gzip; do
+        command -v "$t" >/dev/null 2>&1 || die "缺少宿主机工具: $t"
+    done
+}
+
+stage1() {
+    say "Stage 1: debootstrap --foreign ($SUITE arm64)"
+    check_tools
+
+    if [[ -f "$RFS/debootstrap/debootstrap" && -e "$RFS/bin/busybox" && "${FORCE_REBUILD:-0}" != "1" ]]; then
+        ok "检测到已有未完成 second-stage 的 $RFS（设置 FORCE_REBUILD=1 可清空重建）"
+        return 0
+    fi
+
+    mkdir -p "$OUT"
+    rm -rf "$RFS" "$FSTATE"
+    mkdir -p "$RFS"
+
+    local include_csv
+    include_csv="$(IFS=,; echo "${PKGS[*]}")"
+    ok "镜像源: $MIRROR"
+    ok "预装包 (${#PKGS[@]}): $include_csv"
+
+    "$FAKEROOT" -s "$FSTATE" -- \
+        debootstrap --arch=arm64 --foreign --variant=minbase \
+        --include="$include_csv" \
+        "$SUITE" "$RFS" "$MIRROR" || die "debootstrap --foreign 失败"
+
+    # 预提取 busybox-static 里的 /bin/busybox 到 /usr/bin/busybox（usrmerge 下 /bin -> usr/bin），
+    # 确保首次开机在 --second-stage 运行前，init.c 串口 shell 与 /init 的 busybox ip 就能立刻工作。
+    local bb_deb
+    bb_deb="$(ls "$RFS"/var/cache/apt/archives/busybox-static_*.deb 2>/dev/null | head -n 1)"
+    [[ -f "$bb_deb" ]] || die "未找到 busybox-static_*.deb"
+    dpkg-deb --fsys-tarfile "$bb_deb" | tar -xOf - ./bin/busybox > "$RFS/usr/bin/busybox" || die "预提取 busybox 失败"
+    chmod 0755 "$RFS/usr/bin/busybox"
+
+    [[ -x "$RFS/bin/busybox" ]] || die "rootfs 中缺少可执行 /bin/busybox"
+    ok "Stage 1 完成 ($(du -sh "$RFS" | cut -f1))"
+}
+
+overlay() {
+    say "注入 RMX2111 驱动/固件/静态图形栈/启动脚本"
+    [[ -d "$RFS" ]] || die "先运行 $0 --stage1"
+
+    local SRC="$SDDIR/rootfs_src"
+    local DSRC="$SDDIR/debian_src"
+    local GFX="$REPO/gfx/dist"
+
+    [[ -d "$GFX" ]]  || die "缺少 $GFX（先运行 bash gfx/build.sh）"
+    [[ -d "$DSRC" ]] || die "缺少 $DSRC"
+
+    # 若尚未预提取 busybox（例如断点续跑 --overlay），从缓存 deb 中补提取
+    if [[ ! -x "$RFS/bin/busybox" ]]; then
+        local bb_deb
+        bb_deb="$(ls "$RFS"/var/cache/apt/archives/busybox-static_*.deb 2>/dev/null | head -n 1)"
+        if [[ -f "$bb_deb" ]]; then
+            dpkg-deb --fsys-tarfile "$bb_deb" | tar -xOf - ./bin/busybox > "$RFS/usr/bin/busybox"
+            chmod 0755 "$RFS/usr/bin/busybox"
+        fi
+    fi
+
+    mkdir -p "$RFS/opt/kms" "$RFS/sbin" "$RFS/lib/firmware" \
+             "$RFS/usr/share/fonts" "$RFS/root/.ssh" "$RFS/run"
+
+    for b in kms-display panel statusd kmsctl tapd; do
+        install -m 0755 "$GFX/$b" "$RFS/opt/kms/$b"
+    done
+    for t in probe_power probe_wifi; do
+        [[ -f "$GFX/$t" ]] && install -m 0755 "$GFX/$t" "$RFS/opt/kms/$t"
+    done
+
+    for f in start-gui gui-watchdog wifi-up; do
+        [[ -f "$SRC/sbin/$f" ]] && install -m 0755 "$SRC/sbin/$f" "$RFS/sbin/$f"
+    done
+    [[ -f "$GFX/wmt-init" ]] && install -m 0755 "$GFX/wmt-init" "$RFS/sbin/wmt-init"
+
+    # Debian 专属 /init 与 firstboot 脚本
+    install -m 0755 "$DSRC/init" "$RFS/init"
+    install -m 0755 "$DSRC/sbin/debian-firstboot" "$RFS/sbin/debian-firstboot"
+
+    # CONSYS/WMT + gen4m Wi-Fi 固件
+    for fw in "$REPO"/gfx/firmware/WIFI_RAM_CODE_* "$REPO"/gfx/firmware/soc2_0_*_hdr.bin "$REPO"/gfx/firmware/*.cfg; do
+        [[ -f "$fw" ]] || continue
+        install -m 0644 "$fw" "$RFS/lib/firmware/$(basename "$fw")"
+    done
+
+    # TTF 字体
+    if [[ -f "$REPO/gfx/fonts/DejaVuSans.ttf" ]]; then
+        install -m 0644 "$REPO/gfx/fonts/DejaVuSans.ttf" "$RFS/usr/share/fonts/DejaVuSans.ttf"
+    fi
+    if [[ -f "$REPO/gfx/fonts/DejaVuSans-Bold.ttf" ]]; then
+        install -m 0644 "$REPO/gfx/fonts/DejaVuSans-Bold.ttf" "$RFS/usr/share/fonts/DejaVuSans-Bold.ttf"
+    fi
+
+    # 预置 DNS，确保首次开机后立刻可解析
+    printf "nameserver 223.5.5.5\nnameserver 119.29.29.29\nnameserver 8.8.8.8\n" > "$RFS/etc/resolv.conf"
+    echo "rmx2111-debian" > "$RFS/etc/hostname"
+
+    # 若宿主机存在 SSH 公钥，顺手写入 /root/.ssh/authorized_keys（仍保留密码登录）
+    chmod 0700 "$RFS/root/.ssh"
+    : > "$RFS/root/.ssh/authorized_keys"
+    for pub in "$HOME"/.ssh/id_ed25519.pub "$HOME"/.ssh/id_rsa.pub; do
+        [[ -f "$pub" ]] && cat "$pub" >> "$RFS/root/.ssh/authorized_keys"
+    done
+    if [[ -s "$RFS/root/.ssh/authorized_keys" ]]; then
+        chmod 0600 "$RFS/root/.ssh/authorized_keys"
+    else
+        rm -f "$RFS/root/.ssh/authorized_keys"
+    fi
+
+    ok "静态图形栈、wmt-init、16 个固件与 Debian /init 注入完成"
+}
+
+image() {
+    say "打包 ext4 镜像 (${SIZE_MB} MB, 4.14 兼容)"
+    [[ -d "$RFS" ]] || die "先运行 $0 --stage1"
+
+    rm -f "$IMG" "$IMG_GZ"
+    truncate -s "${SIZE_MB}M" "$IMG" || die "truncate 失败"
+
+    local fk=("$FAKEROOT")
+    [[ -f "$FSTATE" ]] && fk+=(-i "$FSTATE")
+    fk+=(--)
+
+    "${fk[@]}" mkfs.ext4 -q -F -L debian -m 1 \
+        -O ^orphan_file,^metadata_csum_seed \
+        -d "$RFS" "$IMG" || die "mkfs.ext4 -d 失败"
+
+    e2fsck -f -y "$IMG" >/dev/null 2>&1 || true
+    ok "镜像: $IMG ($(stat -c%s "$IMG") bytes, MD5: $(md5sum "$IMG" | awk '{print $1}'))"
+
+    say "生成压缩包（供 TWRP /tmp 内存盘高速推送）"
+    gzip -1 -c "$IMG" > "$IMG_GZ" || die "gzip 失败"
+    ok "压缩包: $IMG_GZ ($(stat -c%s "$IMG_GZ") bytes)"
+}
+
+case "${1:---all}" in
+--stage1)  stage1 ;;
+--overlay) overlay ;;
+--image)   image ;;
+--all)     stage1; overlay; image ;;
+*) echo "用法: $0 [--stage1|--overlay|--image|--all]"; exit 1 ;;
+esac

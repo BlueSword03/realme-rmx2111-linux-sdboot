@@ -30,6 +30,7 @@ run_wpa_dhcp() {
     fi
     killall wpa_supplicant 2>/dev/null || true
     killall udhcpc 2>/dev/null || true
+    killall dhclient 2>/dev/null || true
     mkdir -p /var/run/wpa_supplicant
     ip link set wlan0 up
     wpa_supplicant -B -i wlan0 -c "$conf" || return 1
@@ -44,7 +45,14 @@ run_wpa_dhcp() {
         i=$((i + 1))
     done
 
-    udhcpc -i wlan0 -n -q -t 10 || return 1
+    if command -v dhclient >/dev/null 2>&1; then
+        dhclient -1 -v wlan0 || return 1
+    elif command -v udhcpc >/dev/null 2>&1; then
+        udhcpc -i wlan0 -n -q -t 10 || return 1
+    else
+        echo "[wifi-up] ERROR: neither dhclient nor udhcpc found"
+        return 1
+    fi
     ip addr show wlan0
     return 0
 }
@@ -74,6 +82,7 @@ status)
 off)
     killall wpa_supplicant 2>/dev/null || true
     killall udhcpc 2>/dev/null || true
+    killall dhclient 2>/dev/null || true
     ip link set wlan0 down 2>/dev/null || true
     sleep 0.2
     if [ -c /dev/wmtWifi ]; then

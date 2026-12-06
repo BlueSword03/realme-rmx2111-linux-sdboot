@@ -1,0 +1,71 @@
+#!/bin/sh
+# One-time Debian 12 post-second-stage setup for RMX2111 SD-Boot.
+set -e
+
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export DEBIAN_FRONTEND=noninteractive
+
+echo "[firstboot] configuring hostname and hosts ..."
+echo "rmx2111-debian" > /etc/hostname
+cat > /etc/hosts <<'EOF'
+127.0.0.1   localhost rmx2111-debian rmx2111
+::1         localhost ip6-localhost ip6-loopback
+EOF
+
+echo "[firstboot] configuring fstab ..."
+cat > /etc/fstab <<'EOF'
+proc      /proc    proc     defaults  0 0
+sysfs     /sys     sysfs    defaults  0 0
+devpts    /dev/pts devpts   defaults  0 0
+tmpfs     /tmp     tmpfs    defaults  0 0
+EOF
+
+echo "[firstboot] configuring apt sources (Debian 12 bookworm) ..."
+cat > /etc/apt/sources.list <<'EOF'
+deb https://mirrors.tuna.tsinghua.edu.cn/debian/ bookworm main contrib non-free non-free-firmware
+deb https://mirrors.tuna.tsinghua.edu.cn/debian/ bookworm-updates main contrib non-free non-free-firmware
+deb https://mirrors.tuna.tsinghua.edu.cn/debian-security bookworm-security main contrib non-free non-free-firmware
+EOF
+
+echo "[firstboot] setting root password (default: rmx2111) ..."
+if command -v chpasswd >/dev/null 2>&1; then
+    echo "root:rmx2111" | chpasswd
+fi
+
+echo "[firstboot] configuring sshd ..."
+mkdir -p /etc/ssh/sshd_config.d /run/sshd /root/.ssh
+chmod 0700 /root/.ssh
+cat > /etc/ssh/sshd_config.d/99-rmx2111.conf <<'EOF'
+PermitRootLogin yes
+PasswordAuthentication yes
+PubkeyAuthentication yes
+UseDNS no
+EOF
+
+if [ -x /usr/bin/ssh-keygen ]; then
+    /usr/bin/ssh-keygen -A
+fi
+
+# Ensure busybox symlink exists at /bin/busybox for init.c serial shell
+if [ ! -e /bin/busybox ] && [ -x /usr/bin/busybox ]; then
+    ln -sf /usr/bin/busybox /bin/busybox
+fi
+
+# Ensure resolv.conf exists
+if [ ! -s /etc/resolv.conf ]; then
+    printf 'nameserver 223.5.5.5\nnameserver 119.29.29.29\nnameserver 8.8.8.8\n' > /etc/resolv.conf
+fi
+
+# Create a handy login MOTD
+cat > /etc/motd <<'EOF'
+
+=============================================
+  RMX2111 SD-Boot - Debian GNU/Linux 12
+  MT6853 / Kernel 4.14.186 (UFS untouched)
+=============================================
+
+EOF
+
+touch /etc/.debian-ready
+sync
+echo "[firstboot] DONE"
