@@ -1,0 +1,130 @@
+#!/bin/sh
+# wifi-up - Bring up MT6853 Wi-Fi (CONSYS WMT + gen4m -> wlan0)
+#
+# Usage:
+#   wifi-up                 # start wmt-init daemon + power on Wi-Fi -> wlan0
+#   wifi-up status          # show wmt-init / wlan0 / dmesg summary
+#   wifi-up off             # power off Wi-Fi (echo 0 > /dev/wmtWifi)
+#   wifi-up connect SSID PSK # connect via wpa_supplicant + udhcpc (if installed)
+
+LOG=/tmp/wmt-init.log
+READY=/tmp/wmt-init.ready
+
+show_status() {
+    echo "=== wmt-init ==="
+    ps | grep '[w]mt-init' || echo "(not running)"
+    [ -f "$READY" ] && cat "$READY"
+    echo "=== devices ==="
+    ls -l /dev/wmtdetect /dev/stpwmt /dev/wmtWifi 2>&1
+    echo "=== net ==="
+    ip link show wlan0 2>/dev/null || ip link
+    echo "=== ieee80211 ==="
+    ls -la /sys/class/ieee80211 2>&1
+}
+
+case "${1:-up}" in
+status)
+    show_status
+    exit 0
+    ;;
+off)
+    if [ -c /dev/wmtWifi ]; then
+        printf '0' > /dev/wmtWifi
+        echo "[wifi-up] powered off Wi-Fi"
+    else
+        echo "[wifi-up] /dev/wmtWifi not present"
+    fi
+    exit 0
+    ;;
+connect)
+    SSID="$2"
+    PSK="$3"
+    if [ -z "$SSID" ]; then
+        echo "Usage: wifi-up connect <SSID> [PSK]"
+        exit 1
+    fi
+    [ -e /sys/class/net/wlan0 ] || "$0" up || exit 1
+    if ! command -v wpa_supplicant >/dev/null 2>&1; then
+        echo "[wifi-up] ERROR: wpa_supplicant not installed (run: apk add wpa_supplicant iw)"
+        exit 1
+    fi
+    killall wpa_supplicant 2>/dev/null
+    killall udhcpc 2>/dev/null
+    cat > /tmp/wpa.conf <<EOF
+ctrl_interface=/var/run/wpa_supplicant
+network={
+    ssid="$SSID"
+EOF
+    if [ -n "$PSK" ]; then
+        printf '    psk="%s"\n' "$PSK" >> /tmp/wpa.conf
+    else
+        printf '    key_mgmt=NONE\n' >> /tmp/wpa.conf
+    fi
+    printf '}\n' >> /tmp/wpa.conf
+    mkdir -p /var/run/wpa_supplicant
+    ip link set wlan0 up
+    wpa_supplicant -B -i wlan0 -c /tmp/wpa.conf
+    sleep 2
+    udhcpc -i wlan0 -n -q -t 10
+    ip addr show wlan0
+    exit 0
+    ;;
+esac
+
+# ---- up ----
+if ! ps | grep -q '[w]mt-init'; then
+    rm -f "$READY"
+    echo "[wifi-up] starting /sbin/wmt-init -> $LOG"
+    /sbin/wmt-init > "$LOG" 2>&1 &
+    i=0
+    while [ ! -f "$READY" ] && [ $i -lt 60 ]; do
+        sleep 0.1
+        i=$((i + 1))
+    done
+    if [ ! -f "$READY" ]; then
+        echo "[wifi-up] ERROR: wmt-init did not become ready"
+        cat "$LOG"
+        exit 1
+    fi
+    cat "$READY"
+else
+    echo "[wifi-up] wmt-init already running"
+fi
+
+if [ ! -c /dev/wmtWifi ]; then
+    echo "[wifi-up] ERROR: /dev/wmtWifi missing"
+    cat "$LOG"
+    exit 1
+fi
+
+if [ -e /sys/class/net/wlan0 ]; then
+    ip link set wlan0 up 2>/dev/null
+    echo "[wifi-up] wlan0 already present and UP"
+    ip link show wlan0
+    exit 0
+fi
+
+echo "[wifi-up] powering on Wi-Fi (writing '1' to /dev/wmtWifi)..."
+if ! printf '1' > /dev/wmtWifi; then
+    echo "[wifi-up] WARN: write to /dev/wmtWifi returned error; waiting briefly for wlan0..."
+fi
+
+i=0
+while [ ! -e /sys/class/net/wlan0 ] && [ $i -lt 75 ]; do
+    sleep 0.2
+    i=$((i + 1))
+done
+
+if [ -e /sys/class/net/wlan0 ]; then
+    ip link set wlan0 up 2>/dev/null
+    echo "[wifi-up] SUCCESS: wlan0 is UP!"
+    ip link show wlan0
+    exit 0
+else
+    echo "[wifi-up] ERROR: wlan0 did not appear within 10s"
+    echo "--- wmt-init.log ---"
+    cat "$LOG"
+    echo "--- dmesg (wmt/wlan) ---"
+    dmesg | grep -iE 'wmt|wlan|consys|wifi|firmware|gen4' | tail -n 50
+    exit 1
+fi

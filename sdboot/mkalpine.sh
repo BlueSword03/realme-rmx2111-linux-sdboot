@@ -68,28 +68,29 @@ install_gui() {
     done
     ok "诊断工具 -> /opt/kms/probe_{power,wifi}"
 
-    for f in start-gui gui-watchdog ramroot; do
-        install -m 0755 "$SRC/sbin/$f" "$RFS/sbin/$f"
+    for f in start-gui gui-watchdog ramroot wifi-up; do
+        if [[ -f "$SRC/sbin/$f" ]]; then
+            install -m 0755 "$SRC/sbin/$f" "$RFS/sbin/$f"
+        fi
     done
-    ok "3 个脚本 -> /sbin"
+    if [[ -f "$GFX/wmt-init" ]]; then
+        install -m 0755 "$GFX/wmt-init" "$RFS/sbin/wmt-init"
+    fi
+    ok "脚本与 wmt-init -> /sbin"
 
-    # WiFi 固件：内核 request_firmware() 在 /lib/firmware 下查找。
-    # gen4m 的 soc2_2x2 profile 会按以下顺序尝试（flavor 为空时，见
-    # chips/soc2_2x2/soc2_2x2.c 的 soc2_2x2ConstructFirmwarePrio）：
-    #   WIFI_RAM_CODE_soc2_0_3_1.bin  ->  无扩展名  ->  原名  ->  原名.bin
-    # 本机 DTB 的 mediatek,wifi 节点没有 flavor_bin 属性，所以 flavor 为空；
-    # 而 Android vendor 里只有 _3c_1 / _3d_1 两个 flavor 变体，
-    # 因此这里把它们连同别名一起放进镜像（别名是硬链接，不占额外空间）。
+    # WiFi / CONSYS WMT 固件：内核 request_firmware() 在 /lib/firmware 下查找。
+    # 包括 WMT_SOC.cfg、soc2_0_{patch,ram}_*_hdr.bin（由 wmt-init 通过 /dev/stpwmt 告知内核）
+    # 以及 gen4m 的 WIFI_RAM_CODE_soc2_0_*.bin（plat/mt6853 按 A-die 0x6631/0x6635 自动选 c/d）。
     mkdir -p "$RFS/lib/firmware"
     if [[ -d "$REPO/gfx/firmware" ]]; then
         local fwcnt=0
-        for fw in "$REPO"/gfx/firmware/WIFI_RAM_CODE_*; do
+        for fw in "$REPO"/gfx/firmware/WIFI_RAM_CODE_* "$REPO"/gfx/firmware/soc2_0_*_hdr.bin "$REPO"/gfx/firmware/*.cfg; do
             [[ -f "$fw" ]] || continue
             install -m 0644 "$fw" "$RFS/lib/firmware/$(basename "$fw")"
             fwcnt=$((fwcnt+1))
         done
         if [[ $fwcnt -gt 0 ]]; then
-            ok "$fwcnt 个 WiFi 固件 -> /lib/firmware"
+            ok "$fwcnt 个 WiFi/WMT 固件 -> /lib/firmware"
         fi
     else
         err "缺少 gfx/firmware/（WiFi 固件，驱动将无法加载）"

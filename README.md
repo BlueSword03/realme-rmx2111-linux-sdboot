@@ -11,7 +11,7 @@ realme V5（RMX2111 / MT6853 / 天玑720）的 **SD 卡启动 Linux** 工具链�
 
 | 能力 | 状态 |
 |---|---|
-| 原厂 4.14 内核启动 | ✅ kernel / dtb 逐字节未修改 |
+| 4.14.186 内核启动 | ✅ 复用机内 `4.14.186-by-sanba-coolapk@sanba #7`（含 KVM/容器/CONSYS），kernel/dtb 逐字节未二次修改 |
 | SD 卡 ext4 rootfs（loop 挂载 + switch_root） | ✅ |
 | Alpine Linux 3.20 (musl aarch64) | ✅ |
 | Python 3.12 | ✅ |
@@ -22,10 +22,10 @@ realme V5（RMX2111 / MT6853 / 天玑720）的 **SD 卡启动 Linux** 工具链�
 | 自制图形界面 + 状态栏 | ✅ v1 |
 | 背光调节 | ✅ 1..2047，DISPLAY 页可调 |
 | TTF 字体 | ✅ stb_truetype + DejaVuSans |
-| 电池/充电信息 | ✅ 容量/协议/电压/电流/上限/功率/温度（PD 已实测验证） |
+| 电池/充电信息 | ✅ PD 3.0 5V/3A（15W）满血实测通过（本机单电芯 VOOC30 平台，原厂 ColorOS 亦锁定 5V/3A、OVP 5.8V；`battery/charge_now` 实为 VBUS mV，`battery/current_max` 为硬编码 2000） |
 | 日志查看 | ✅ 日志页读尾部 4KB |
 | 触摸手势 | ✅ 点击 / 水平滑动切页 / 长按 |
-| WiFi | 🔴 驱动从未编译（`wlan/core/` 缺 Makefile），需重编内核才能推进 |
+| WiFi | ✅ 已打通（`wmt-init` + WMT/CONSYS 固件 + 内置 `gen4m`，无需重编内核；实测 5GHz 扫描、WPA2 连接、IPv4/IPv6 DHCP 全通） |
 | GPU 加速 | ❌ 无 musl 用户态 blob |
 
 ### 已知问题
@@ -107,7 +107,8 @@ linux_port-sdboot/
 │   ├── addpkgs.py          离线下载 Alpine 包及依赖
 │   ├── init.c              自建 init：framebuffer + USB 串口 + SD + loop + switch_root
 │   ├── menu.c              音量键启动菜单
-│   ├── rootfs_src/         运行时脚本（/init、start-gui、gui-watchdog、ramroot）
+│   ├── wmt-init.c          MT6853 CONSYS/WMT 用户态初始化与 patch 守护进程（替代 wmt_loader + wmt_launcher）
+│   ├── rootfs_src/         运行时脚本（/init、start-gui、gui-watchdog、ramroot、wifi-up）
 │   ├── bench/              基准测试脚本
 │   └── build/, out/        构建产物（不入库）
 │
@@ -134,12 +135,17 @@ linux_port-sdboot/
 路径通过环境变量覆盖：`CLANG` / `SYSROOT` / `RT`。
 
 ```bash
-# 1. 编译图形程序（输出到 gfx/dist/）
+# 1. 编译图形程序（输出到 gfx/dist/）与静态 Wi-Fi 初始化守护 wmt-init
 bash gfx/build.sh
 bash gfx/build.sh panel statusd        # 只构建指定目标
+aarch64-linux-gnu-gcc -static -O2 -Wall -Wextra -o gfx/dist/wmt-init sdboot/wmt-init.c && aarch64-linux-gnu-strip gfx/dist/wmt-init
 
-# 2. 只更新图形栈并重建 ext4 镜像（推荐，不动 python / 工具链）
+# 2. 只更新图形栈/Wi-Fi 固件与脚本并重建 ext4 镜像（推荐，不动 python / 工具链）
 bash sdboot/mkalpine.sh --gui
+
+# 3. 设备内启动/连接 Wi-Fi（Alpine 需已装 iw 与 wpa_supplicant）
+# /sbin/wifi-up
+# /sbin/wifi-up connect "<SSID>" "<PSK>"
 
 # 3. 构建 boot.img（kernel/dtb 取自原厂备份，逐字节校验）
 bash sdboot/build.sh
