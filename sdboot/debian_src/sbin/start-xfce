@@ -12,6 +12,25 @@ export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 export HOME="/root"
 export LANG="C.UTF-8"
 
+# If invoked from inside a running X11/XFCE session (e.g. clicking a .desktop icon),
+# re-exec completely detached in its own session so killing xfce4-session / Xvfb
+# cannot send SIGHUP/SIGTERM to this script or leak stale session env vars.
+if [ "${RMX_XFCE_DETACHED:-0}" != "1" ] && [ -n "${DISPLAY:-}" ]; then
+    if command -v setsid >/dev/null 2>&1; then
+        exec setsid -f env -i \
+            PATH="$PATH" HOME="$HOME" LANG="$LANG" RMX_XFCE_DETACHED=1 \
+            /bin/sh "$0" "$@" >/tmp/start-xfce-launcher.log 2>&1 </dev/null
+    else
+        nohup env -i \
+            PATH="$PATH" HOME="$HOME" LANG="$LANG" RMX_XFCE_DETACHED=1 \
+            /bin/sh "$0" "$@" >/tmp/start-xfce-launcher.log 2>&1 </dev/null &
+        exit 0
+    fi
+fi
+
+trap '' HUP
+unset DBUS_SESSION_BUS_ADDRESS SESSION_MANAGER XDG_SESSION_ID XDG_SESSION_COOKIE XFSM_VERBOSE
+
 MODE_FILE="/tmp/desktop-mode"
 BRIDGE="/opt/kms/x11-kms-bridge"
 DISP=":0"
@@ -70,8 +89,22 @@ pkill -x statusd 2>/dev/null || killall statusd 2>/dev/null || true
 pkill -x x11-kms-bridge 2>/dev/null || true
 pkill -x onboard 2>/dev/null || true
 pkill -x xfce4-session 2>/dev/null || true
+pkill -x xfwm4 2>/dev/null || true
+pkill -x xfce4-panel 2>/dev/null || true
+pkill -x xfdesktop 2>/dev/null || true
+pkill -x xfsettingsd 2>/dev/null || true
+pkill -x xfconfd 2>/dev/null || true
 pkill -x Xvfb 2>/dev/null || true
-sleep 0.5
+
+# Wait up to 2s for old Xvfb to exit cleanly before removing lock
+i=0
+while pgrep -x Xvfb >/dev/null 2>&1 && [ $i -lt 20 ]; do
+    sleep 0.1
+    i=$((i + 1))
+done
+pkill -9 -x Xvfb 2>/dev/null || true
+pkill -9 -x x11-kms-bridge 2>/dev/null || true
+sleep 0.2
 rm -f /tmp/.X0-lock /tmp/.X11-unix/X0
 
 # 4. Seed XFCE4 2x HiDPI + non-composited fast config (first run only)
@@ -162,7 +195,7 @@ echo "[xfce] starting x11-kms-bridge (rot=${ROT}, fps=30) ..."
 "$BRIDGE" -d "$DISP" -r "$ROT" -f 30 >/tmp/x11-bridge.log 2>&1 &
 sleep 0.4
 
-# 7. Launch XFCE4 session (with dbus-run-session)
+# 7. Launch XFCE4 session (with clean dbus-run-session)
 export DISPLAY="$DISP"
 export XDG_RUNTIME_DIR="/run/user/0"
 mkdir -p "$XDG_RUNTIME_DIR"
@@ -175,7 +208,8 @@ nohup dbus-run-session -- startxfce4 >/tmp/xfce4.log 2>&1 </dev/null &
 if command -v onboard >/dev/null 2>&1; then
     (
         sleep 5
-        DISPLAY="$DISP" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" nohup onboard >/tmp/onboard.log 2>&1 </dev/null &
+        pgrep -x onboard >/dev/null 2>&1 || \
+            DISPLAY="$DISP" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" nohup onboard >/tmp/onboard.log 2>&1 </dev/null &
     ) &
 fi
 

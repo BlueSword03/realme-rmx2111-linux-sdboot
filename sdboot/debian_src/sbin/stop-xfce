@@ -4,6 +4,26 @@
 set -u
 
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export HOME="/root"
+export LANG="C.UTF-8"
+
+# Detach when invoked from inside XFCE (e.g. Back-to-Panel.desktop) so killing
+# xfce4-session / Xvfb does not terminate this script before /sbin/start-gui runs.
+if [ "${RMX_XFCE_DETACHED:-0}" != "1" ] && [ -n "${DISPLAY:-}" ]; then
+    if command -v setsid >/dev/null 2>&1; then
+        exec setsid -f env -i \
+            PATH="$PATH" HOME="$HOME" LANG="$LANG" RMX_XFCE_DETACHED=1 \
+            /bin/sh "$0" "$@" >/tmp/stop-xfce-launcher.log 2>&1 </dev/null
+    else
+        nohup env -i \
+            PATH="$PATH" HOME="$HOME" LANG="$LANG" RMX_XFCE_DETACHED=1 \
+            /bin/sh "$0" "$@" >/tmp/stop-xfce-launcher.log 2>&1 </dev/null &
+        exit 0
+    fi
+fi
+
+trap '' HUP
+unset DBUS_SESSION_BUS_ADDRESS SESSION_MANAGER XDG_SESSION_ID XDG_SESSION_COOKIE DISPLAY
 
 echo "[xfce] stopping desktop session ..."
 pkill -x onboard 2>/dev/null || true
@@ -11,10 +31,14 @@ pkill -x xfce4-session 2>/dev/null || true
 pkill -x xfwm4 2>/dev/null || true
 pkill -x xfce4-panel 2>/dev/null || true
 pkill -x xfdesktop 2>/dev/null || true
+pkill -x xfsettingsd 2>/dev/null || true
+pkill -x xfconfd 2>/dev/null || true
 pkill -x x11-kms-bridge 2>/dev/null || true
 sleep 0.4
 pkill -x Xvfb 2>/dev/null || true
 sleep 0.3
+pkill -9 -x Xvfb 2>/dev/null || true
+pkill -9 -x x11-kms-bridge 2>/dev/null || true
 rm -f /tmp/.X0-lock /tmp/.X11-unix/X0 /dev/shm/kms_fb.raw /tmp/desktop-mode
 
 echo "[xfce] restoring 3x3 control panel ..."
