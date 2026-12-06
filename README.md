@@ -46,7 +46,7 @@ realme V5（RMX2111 / MT6853 / 天玑720）的 **SD 卡启动 Linux** 工具链�
 
 | 程序 | 与归档二进制对比 | 说明 |
 |---|---|---|
-| `panel` | 已扩展 | 亮度页、电池页（真实 VBUS + 充放电方向）、Wi-Fi 交互页、日志页、手势、TTF 文字、批量发送 |
+| `panel` | 已扩展 | 亮度页、电池页（真实 VBUS + 充放电方向）、Wi-Fi 交互页、XFCE 桌面横竖屏启动页、日志页、手势、TTF 文字、批量发送 |
 | `kms-display` | 已扩展 | `bright` 命令、TTF 渲染（`ttext`）、多行命令、未知命令日志、独立 `SOCK_DGRAM` 共享显存直刷通道（`/tmp/kms-fb.sock` + `/dev/shm/kms_fb.raw`，供 X11 桌面桥接使用） |
 | `statusd` | 已扩展 | 文字改走 `ttext`（大小巧合相同，字节不同） |
 | `kmsctl` | 字节完全相同 ✅ | 未受影响 |

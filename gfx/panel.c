@@ -21,6 +21,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/time.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <linux/input.h>
 
@@ -49,28 +50,32 @@ struct btn {
     int id;
 };
 
-/* 3 列 x 3 行。
+/* 3 列 x 3 行 + 第 4 行全宽 DESKTOP 入口按钮。
  * 列宽 = (SCR_W - 2*MARGIN - 2*GAP) / 3 = (1080 - 120 - 40) / 3 = 306
- * 起点 60，末端 60 + 3*306 + 2*20 = 1018，右侧留 62，与左侧对称性足够。 */
+ * 起点 60，末端 60 + 3*306 + 2*20 = 1018，右侧留 62，与左侧对称性足够。
+ * 4 行总范围: y = 156 .. 956，下方 44px 留白接 CONTENT_Y (1000)，不挤压内容区与状态栏。 */
 #define BTN_MARGIN  60
 #define BTN_GAP     20
 #define BTN_W       306
-#define BTN_H       220
-#define BTN_R0_Y    250
-#define BTN_ROW_GAP 25
+#define BTN_FULL_W  (3 * BTN_W + 2 * BTN_GAP)   /* 958 */
+#define BTN_H       190
+#define BTN_DESK_H  170
+#define BTN_R0_Y    156
+#define BTN_ROW_GAP 20
 #define BTN_COL(n)  (BTN_MARGIN + (n) * (BTN_W + BTN_GAP))
 #define BTN_ROW(n)  (BTN_R0_Y + (n) * (BTN_H + BTN_ROW_GAP))
 
 static struct btn g_btns[] = {
-    { "SYSTEM",  BTN_COL(0), BTN_ROW(0), BTN_W, BTN_H, C_BLUE,   0 },
-    { "NETWORK", BTN_COL(1), BTN_ROW(0), BTN_W, BTN_H, C_GREEN,  1 },
-    { "BATTERY", BTN_COL(2), BTN_ROW(0), BTN_W, BTN_H, C_GREEN,  2 },
-    { "UPTIME",  BTN_COL(0), BTN_ROW(1), BTN_W, BTN_H, C_YELLOW, 3 },
-    { "MEMORY",  BTN_COL(1), BTN_ROW(1), BTN_W, BTN_H, C_YELLOW, 4 },
-    { "TOUCH",   BTN_COL(2), BTN_ROW(1), BTN_W, BTN_H, C_BLUE,   5 },
-    { "LOG",     BTN_COL(0), BTN_ROW(2), BTN_W, BTN_H, C_GRAY,   6 },
-    { "DISPLAY", BTN_COL(1), BTN_ROW(2), BTN_W, BTN_H, C_GREEN,  7 },
-    { "WIFI",    BTN_COL(2), BTN_ROW(2), BTN_W, BTN_H, C_BLUE,   8 },
+    { "SYSTEM",       BTN_COL(0), BTN_ROW(0), BTN_W,      BTN_H,      C_BLUE,   0 },
+    { "NETWORK",      BTN_COL(1), BTN_ROW(0), BTN_W,      BTN_H,      C_GREEN,  1 },
+    { "BATTERY",      BTN_COL(2), BTN_ROW(0), BTN_W,      BTN_H,      C_GREEN,  2 },
+    { "UPTIME",       BTN_COL(0), BTN_ROW(1), BTN_W,      BTN_H,      C_YELLOW, 3 },
+    { "MEMORY",       BTN_COL(1), BTN_ROW(1), BTN_W,      BTN_H,      C_YELLOW, 4 },
+    { "TOUCH",        BTN_COL(2), BTN_ROW(1), BTN_W,      BTN_H,      C_BLUE,   5 },
+    { "LOG",          BTN_COL(0), BTN_ROW(2), BTN_W,      BTN_H,      C_GRAY,   6 },
+    { "DISPLAY",      BTN_COL(1), BTN_ROW(2), BTN_W,      BTN_H,      C_GREEN,  7 },
+    { "WIFI",         BTN_COL(2), BTN_ROW(2), BTN_W,      BTN_H,      C_BLUE,   8 },
+    { "XFCE DESKTOP", BTN_COL(0), BTN_ROW(3), BTN_FULL_W, BTN_DESK_H, C_GREEN,  9 },
 };
 #define NBTN ((int)(sizeof(g_btns)/sizeof(g_btns[0])))
 
@@ -111,6 +116,15 @@ static struct btn g_btns[] = {
 #define WIFI_MAX_SHOW 6
 #define WIFI_MSG_Y    (CONTENT_Y + 940)                      /* 1940 */
 
+/* 桌面启动页元素（相对内容区，全部落在 INNER_X..INNER_R 与 CONTENT_Y..2000 内） */
+#define DESK_OPT_Y    (CONTENT_Y + 320)                      /* 1320 */
+#define DESK_OPT_H    150
+#define DESK_OPT_GAP  30
+#define DESK_OPT_W    ((INNER_W - DESK_OPT_GAP) / 2)         /* 445 */
+#define DESK_GO_Y     (CONTENT_Y + 530)                      /* 1530 */
+#define DESK_GO_H     160
+#define DESK_MSG_Y    (CONTENT_Y + 900)                      /* 1900 */
+
 /* 背光范围：实测硬件上限 2047（写入 2048..4095 不报错但亮度不再变化） */
 #define BL_MAX       2047
 #define BL_DIM       120
@@ -120,6 +134,9 @@ static int g_hover = -1;
 static int g_run = 1;
 static int g_page_bright;      /* 1 = 当前显示亮度页，用于条带命中 */
 static int g_page_wifi;        /* 1 = 当前显示 Wi-Fi 页，用于按钮与热点列表命中 */
+static int g_page_desktop;     /* 1 = 当前显示 XFCE 桌面启动页 */
+static int g_desk_landscape;   /* 0 = 竖屏 1080x2400，1 = 横屏 2400x1080 */
+static char g_desk_msg[96] = "Select orientation, then tap LAUNCH";
 static int g_got_mt;           /* 1 = 已收到过 ABS_MT 坐标，ABS_X/Y 不再参与 */
 static int g_dragging;         /* 1 = 正在拖动亮度条 */
 
@@ -1327,6 +1344,144 @@ static int wifi_hit(int x, int y, int touch_fd) {
     return 0;
 }
 
+/* ---- XFCE4 桌面启动页（支持选竖屏 / 横屏） ---- */
+static int has_kms_fb_sock(void) {
+    struct stat st;
+    return stat("/tmp/kms-fb.sock", &st) == 0 && S_ISSOCK(st.st_mode);
+}
+
+static void draw_desktop(void) {
+    int has_sock   = has_kms_fb_sock();
+    int has_script = (access("/sbin/start-xfce", X_OK) == 0);
+    int has_bridge = (access("/opt/kms/x11-kms-bridge", X_OK) == 0);
+    int ready      = has_sock && has_script && has_bridge;
+
+    batch_begin();
+    clear_content();
+    content_header("XFCE4 DESKTOP", C_GREEN);
+
+    /* 状态摘要 */
+    cmd_text(INNER_X, CONTENT_Y + 125, 3,
+             has_sock ? "Display : KMS SHM READY (/tmp/kms-fb.sock)"
+                      : "Display : KMS SHM NOT READY (reboot needed)",
+             has_sock ? C_GREEN : C_RED);
+    cmd_text(INNER_X, CONTENT_Y + 185, 3,
+             (has_script && has_bridge)
+                 ? "Bridge  : x11-kms-bridge + start-xfce OK"
+                 : "Bridge  : not installed on this rootfs",
+             (has_script && has_bridge) ? C_GREEN : C_YELLOW);
+    cmd_text(INNER_X, CONTENT_Y + 245, 3,
+             g_desk_landscape
+                 ? "Selected: LANDSCAPE (2400x1080, 2x HiDPI)"
+                 : "Selected: PORTRAIT (1080x2400, 2x HiDPI)",
+             C_BLUE);
+
+    /* 横竖屏选择按钮（2 选 1） */
+    const char *opt_lbl[2] = { "PORTRAIT",  "LANDSCAPE" };
+    const char *opt_sub[2] = { "1080x2400", "2400x1080" };
+    for (int k = 0; k < 2; k++) {
+        int sel = (g_desk_landscape == k);
+        int bx  = INNER_X + k * (DESK_OPT_W + DESK_OPT_GAP);
+        unsigned int bg = sel ? C_BTN_HI : C_BTN_BG;
+        unsigned int bd = sel ? C_WHITE  : C_BTN_BD;
+        cmd_rect(bx, DESK_OPT_Y, DESK_OPT_W, DESK_OPT_H, bg);
+        cmd_frame(bx, DESK_OPT_Y, DESK_OPT_W, DESK_OPT_H, 4, bd);
+        if (sel) cmd_rect(bx, DESK_OPT_Y, 10, DESK_OPT_H, C_GREEN);
+
+        int tw = text_w(4, opt_lbl[k]);
+        int tx = bx + (DESK_OPT_W - tw) / 2;
+        if (tx < bx + 16) tx = bx + 16;
+        cmd_text(tx, DESK_OPT_Y + 34, 4, opt_lbl[k], C_WHITE);
+
+        int sw = text_w(3, opt_sub[k]);
+        int sx = bx + (DESK_OPT_W - sw) / 2;
+        if (sx < bx + 16) sx = bx + 16;
+        cmd_text(sx, DESK_OPT_Y + 92, 3, opt_sub[k], sel ? C_WHITE : C_GRAY);
+    }
+
+    /* 主启动按钮 */
+    const char *go_lbl = g_desk_landscape
+                             ? "LAUNCH XFCE (LANDSCAPE)"
+                             : "LAUNCH XFCE (PORTRAIT)";
+    unsigned int go_bg = ready ? 0x163826 : C_BTN_BG;
+    unsigned int go_bd = ready ? C_GREEN  : C_BTN_BD;
+    cmd_rect(INNER_X, DESK_GO_Y, INNER_W, DESK_GO_H, go_bg);
+    cmd_frame(INNER_X, DESK_GO_Y, INNER_W, DESK_GO_H, 4, go_bd);
+    cmd_rect(INNER_X, DESK_GO_Y, 12, DESK_GO_H, ready ? C_GREEN : C_GRAY);
+    int gw = text_w(5, go_lbl);
+    int gx = INNER_X + (INNER_W - gw) / 2;
+    if (gx < INNER_X + 24) gx = INNER_X + 24;
+    cmd_text(gx, DESK_GO_Y + (DESK_GO_H - 40) / 2, 5, go_lbl, ready ? C_WHITE : C_GRAY);
+
+    /* 操作提示与动态状态 */
+    cmd_text(INNER_X, CONTENT_Y + 740, 3, "Touch: 1-finger click/drag, 2-finger scroll/rclick", C_GRAY);
+    cmd_text(INNER_X, CONTENT_Y + 800, 3, "Exit : tap Back to Panel or run stop-xfce", C_GRAY);
+    cmd_text(INNER_X, DESK_MSG_Y, 3, g_desk_msg, ready ? C_YELLOW : C_RED);
+
+    batch_flush();
+}
+
+static int desktop_hit(int x, int y, int touch_fd) {
+    if (!g_page_desktop) return 0;
+
+    /* 1. 横竖屏切换按钮 */
+    if (y >= DESK_OPT_Y && y < DESK_OPT_Y + DESK_OPT_H) {
+        for (int k = 0; k < 2; k++) {
+            int bx = INNER_X + k * (DESK_OPT_W + DESK_OPT_GAP);
+            if (x >= bx && x < bx + DESK_OPT_W) {
+                g_desk_landscape = k;
+                snprintf(g_desk_msg, sizeof(g_desk_msg),
+                         "Selected %s - tap LAUNCH to start",
+                         k ? "LANDSCAPE (2400x1080)" : "PORTRAIT (1080x2400)");
+                draw_desktop();
+                return 1;
+            }
+        }
+    }
+
+    /* 2. LAUNCH XFCE 按钮 */
+    if (y >= DESK_GO_Y && y < DESK_GO_Y + DESK_GO_H && x >= INNER_X && x < INNER_R) {
+        if (!has_kms_fb_sock()) {
+            snprintf(g_desk_msg, sizeof(g_desk_msg), "Need reboot to activate kms-display SHM");
+            draw_desktop();
+            return 1;
+        }
+        if (access("/sbin/start-xfce", X_OK) != 0 || access("/opt/kms/x11-kms-bridge", X_OK) != 0) {
+            snprintf(g_desk_msg, sizeof(g_desk_msg), "XFCE4 / x11-kms-bridge not installed");
+            draw_desktop();
+            return 1;
+        }
+
+        snprintf(g_desk_msg, sizeof(g_desk_msg), "Starting XFCE4 (%s)...",
+                 g_desk_landscape ? "LANDSCAPE" : "PORTRAIT");
+        draw_desktop();
+        drain_touch(touch_fd);
+
+        pid_t pid = fork();
+        if (pid == 0) {
+            setsid();
+            int dn = open("/dev/null", O_RDONLY);
+            if (dn >= 0) { dup2(dn, 0); if (dn > 2) close(dn); }
+            int lg = open("/tmp/panel-xfce.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (lg >= 0) { dup2(lg, 1); dup2(lg, 2); if (lg > 2) close(lg); }
+            if (touch_fd > 2) close(touch_fd);
+            execl("/sbin/start-xfce", "start-xfce",
+                  g_desk_landscape ? "--landscape" : "--portrait", (char *)NULL);
+            _exit(127);
+        } else if (pid > 0) {
+            /* 立即退出 panel，释放触摸设备并避免与 Xvfb/bridge 抢屏幕 */
+            g_run = 0;
+            return 2;
+        } else {
+            snprintf(g_desk_msg, sizeof(g_desk_msg), "fork failed: %s", strerror(errno));
+            draw_desktop();
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
 /* ---- 手势 ----
  * 阈值参考 Android 的经验值：点击容差 24px（约 5mm），
  * 滑动最小位移 120px，长按 600ms。
@@ -1353,7 +1508,7 @@ static int dist_xy(int dx, int dy) {
 }
 
 /* 页序：手势左右滑动切换 */
-static const int g_page_order[] = { 0, 1, 2, 3, 4, 5, 6, 7, 8 };   /* 按按钮 id 顺序 */
+static const int g_page_order[] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 };   /* 按按钮 id 顺序 */
 #define NPAGES ((int)(sizeof(g_page_order)/sizeof(g_page_order[0])))
 static int g_page_pos = 0;                                       /* 当前页在 g_page_order 里的下标 */
 
@@ -1387,6 +1542,7 @@ static void long_press(int x, int y) {
 static void run_action(int id) {
     g_page_bright = 0;              /* 先关掉，避免旧页面的条带误命中 */
     g_page_wifi = 0;
+    g_page_desktop = 0;
     g_dragging = 0;                 /* 切页时结束任何进行中的拖动 */
     /* 点击按钮时同步页序位置，滑动才会从当前页继发 */
     for (int i = 0; i < NPAGES; i++) {
@@ -1400,8 +1556,9 @@ static void run_action(int id) {
     case 4: do_memory();      break;
     case 5: do_touch();       break;
     case 6: do_log();         break;
-    case 7: draw_bright(); g_page_bright = 1; break;
-    case 8: draw_wifi();   g_page_wifi = 1;   break;
+    case 7: draw_bright();  g_page_bright = 1;  break;
+    case 8: draw_wifi();    g_page_wifi = 1;    break;
+    case 9: draw_desktop(); g_page_desktop = 1; break;
     }
 }
 
@@ -1523,8 +1680,14 @@ int main(void) {
                                  * 缩短到 30ms，只是给按钮高亮一点点可见时间。 */
                                 usleep(30000);
                             } else {
-                                if (!bright_hit(origin_x, origin_y))
-                                    wifi_hit(origin_x, origin_y, fd);
+                                if (!bright_hit(origin_x, origin_y)) {
+                                    if (!wifi_hit(origin_x, origin_y, fd)) {
+                                        if (desktop_hit(origin_x, origin_y, fd) == 2) {
+                                            down = 0;
+                                            break;
+                                        }
+                                    }
+                                }
                             }
                         } else if (moved) {
                             /* 滑动：水平优先 */
