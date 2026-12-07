@@ -175,6 +175,11 @@ overlay() {
         mkdir -p "$RFS/etc/NetworkManager/conf.d"
         install -m 0644 "$DSRC/etc/NetworkManager/conf.d/10-rmx2111.conf" "$RFS/etc/NetworkManager/conf.d/10-rmx2111.conf"
     fi
+    if [[ -d "$DSRC/usr/share/alsa/ucm2/conf.d/mt6853-mt6359" ]]; then
+        mkdir -p "$RFS/usr/share/alsa/ucm2/conf.d/mt6853-mt6359"
+        install -m 0644 "$DSRC/usr/share/alsa/ucm2/conf.d/mt6853-mt6359/mt6853-mt6359.conf" "$RFS/usr/share/alsa/ucm2/conf.d/mt6853-mt6359/mt6853-mt6359.conf"
+        install -m 0644 "$DSRC/usr/share/alsa/ucm2/conf.d/mt6853-mt6359/HiFi.conf" "$RFS/usr/share/alsa/ucm2/conf.d/mt6853-mt6359/HiFi.conf"
+    fi
     [[ -f "$REPO/gfx/x11-kms-bridge.c" ]] && install -m 0644 "$REPO/gfx/x11-kms-bridge.c" "$RFS/opt/kms/x11-kms-bridge.c"
 
     # CONSYS/WMT + gen4m Wi-Fi 固件

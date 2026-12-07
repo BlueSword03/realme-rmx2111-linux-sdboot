@@ -13,6 +13,9 @@ stop_phosh() {
     pkill -x phoc 2>/dev/null || true
     pkill -x phosh 2>/dev/null || true
     pkill -x squeekboard 2>/dev/null || true
+    pkill -x wireplumber 2>/dev/null || true
+    pkill -x pipewire-pulse 2>/dev/null || true
+    pkill -x pipewire 2>/dev/null || true
     pkill -f rmx-brightness-daemon 2>/dev/null || true
     pkill -f rmx-session-daemon 2>/dev/null || true
     pkill -x sway 2>/dev/null || true
@@ -148,6 +151,13 @@ gsettings set org.gnome.settings-daemon.plugins.power idle-dim false 2>/dev/null
 gsettings set org.gnome.settings-daemon.plugins.power sleep-inactive-ac-type 'nothing' 2>/dev/null || true
 gsettings set org.gnome.settings-daemon.plugins.power sleep-inactive-battery-type 'nothing' 2>/dev/null || true
 
+if [ -x /usr/bin/pipewire ]; then
+    /usr/bin/pipewire >/tmp/pipewire.log 2>&1 &
+    sleep 0.3
+    [ -x /usr/bin/wireplumber ] && /usr/bin/wireplumber >/tmp/wireplumber.log 2>&1 &
+    [ -x /usr/bin/pipewire-pulse ] && /usr/bin/pipewire-pulse >/tmp/pipewire-pulse.log 2>&1 &
+    sleep 0.4
+fi
 if [ -x /sbin/rmx-brightness-daemon ]; then
     /sbin/rmx-brightness-daemon >/tmp/rmx-brightness.log 2>&1 &
 fi
