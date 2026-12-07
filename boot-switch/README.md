@@ -1,0 +1,74 @@
+# RMX2111 Boot-Switch（Android 13 ↔ Debian 12 Phosh 双系统切换）
+
+通过校验并刷写 32 MiB `boot` 分区（`PARTNAME=boot` / `sdc52`）后安全重启，在 **Android 13（AlphaDroid + KVM + Magisk）** 与 **SD 卡 Debian 12（Phosh）** 之间一键互相切换。
+
+---
+
+## 核心安全设计
+
+1. **统一 32 MiB 镜像与 AVB 页脚清理**
+   - `boot_android.img`（`33,554,432` B）末尾含 `AVB0`/`AVBf` 页脚；
+   - `boot_linux.img` 由 `boot_sdboot_vt.img` 尾部零填充至精确 `33,554,432` B，彻底清除旧 Android 遗留页脚。
+2. **动态识别 `boot` 分区**
+   - 不盲写硬编码设备号：扫描 `/sys/class/block/*/uevent` 匹配唯一 `PARTNAME=boot`，并与 `by-name/boot`（Android）或 `by-partlabel/boot`（Linux）交叉核验，且验证分区大小精确为 `33554432` 字节。
+3. **刷前 + 刷后回读双重 SHA256 校验**
+   - 刷前验证大小、`ANDROID!` 魔数和 `SHA256SUMS`；
+   - 刷前若发现 `boot` 分区已是目标镜像，自动跳过冗余 UFS 写入；
+   - `dd bs=4194304 conv=fsync` 写完后，`sync` + `flushbufs` 并**全量回读 32 MiB 复核 SHA256**，任何不匹配都会中止重启并尝试自动回滚。
+4. **安全重启 & 硬件兜底**
+   - Android 侧走 `svc power reboot`（优雅停机）；Linux 侧先 `sync` + `sysrq-s` + `mount -o remount,ro /` 再 `busybox reboot -f`（保护 SD 卡 ext4）；
+   - 全程不触碰 `recovery`（TWRP）和 `lk`，随时可用音量键进 TWRP/Fastboot 恢复。
+
+---
+
+## 构建与部署
+
+### 1. 生成 32 MiB 镜像与编译 Android APK（宿主机）
+
+```bash
+cd /home/bluesword/Projects/Realme_V5/linux_port-sdboot/boot-switch
+bash prepare-images.sh          # 生成 build/images/{boot_android.img,boot_linux.img,SHA256SUMS}
+bash android/build-apk.sh       # 编译并签名 build/BootSwitch-rmx2111.apk
+bash deploy-linux.sh --bundle   # 生成 build/linux-boot-switch-bundle.tar.gz
+```
+
+### 2. 部署到 Android 侧（手机在 Android 系统并连上 `adb`）
+
+```bash
+bash deploy-android.sh
+```
+
+部署完成后：
+- 在手机桌面打开 **「双系统切换」**，授予 Magisk Root 权限，即可看到状态并一键切到 Debian Linux；
+- 下拉通知栏 → 编辑快捷磁贴 → 拖出 **「切换 Linux」** 磁贴，随时下拉一键弹窗确认切换。
+
+### 3. 部署到 Linux 侧（手机在 Debian Phosh 并连上 USB RNDIS 或 Wi-Fi SSH）
+
+```bash
+bash deploy-linux.sh --ssh root@192.168.42.2
+```
+
+部署完成后：
+- 在 Phosh 应用抽屉点击 **「切换到 Android」** 即可弹窗确认、刷入并重启回 Android 13；
+- 串口或 SSH 也可以直接执行：`sudo /usr/local/sbin/boot-switch to-android`。
+
+---
+
+## 首次上机安全演练建议（强烈推荐）
+
+在真正点击「刷入并重启」前，先在任意一侧测一次 **无重启回读演练**：
+
+```bash
+# Android 侧演练（写完校验后立刻写回 Android，不重启）
+adb shell "su -c '/system/bin/sh /data/local/boot-switch/boot-switch.sh to-linux --no-reboot'"
+adb shell "su -c '/system/bin/sh /data/local/boot-switch/boot-switch.sh to-android --no-reboot'"
+
+# Linux 侧演练（写完校验后立刻写回 Linux，不重启）
+sudo /usr/local/sbin/boot-switch to-android --no-reboot
+sudo /usr/local/sbin/boot-switch to-linux --no-reboot
+```
+
+## 日后更新内核
+
+- **更新了 Android Magisk / Boot**：在 Android App 点「备份当前 Android Boot」（或 `boot-switch.sh backup-android`），并把更新后的镜像同步给 Linux 侧 `/opt/boot-switch/`（或 SD 卡 `/boot-switch/` 后两边跑 `sync-from-sd`）。
+- **更新了 Linux 内核**：在宿主机重新执行 `prepare-images.sh` 后重跑 `deploy-android.sh` / `deploy-linux.sh`。

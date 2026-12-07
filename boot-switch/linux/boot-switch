@@ -1,0 +1,370 @@
+#!/bin/sh
+# ============================================================================
+# RMX2111 Boot-Switch (Linux Side - Debian 12 / Phosh)
+# Installed at: /usr/local/sbin/boot-switch
+#
+# Safely switches the 32 MiB `boot` partition back to Android 13 (KVM+Magisk)
+# or restores Linux boot, with strict pre-flash & post-flash readback SHA256
+# verification and clean SD ext4 sync before reboot.
+#
+# Usage:
+#   boot-switch status [--kv]
+#   boot-switch verify
+#   boot-switch to-android [--no-reboot]
+#   boot-switch to-linux [--no-reboot]
+#   boot-switch sync-from-sd
+# ============================================================================
+
+set -u
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+DATA_DIR="${BOOT_SWITCH_DIR:-/opt/boot-switch}"
+BOOT_PART_BYTES=33554432
+DD_BS=4194304
+LOCK_DIR="/run/boot-switch.lock"
+SD_RO_MNT="/run/boot-switch-sd-ro"
+HAVE_LOCK=0
+MOUNTED_SD=0
+
+log()  { printf '[boot-switch] %s\n' "$*"; }
+err()  { printf '[boot-switch] ERROR: %s\n' "$*" >&2; }
+die()  { err "$*"; exit 1; }
+
+cleanup() {
+    if [ "$MOUNTED_SD" = "1" ]; then
+        umount "$SD_RO_MNT" 2>/dev/null || true
+        rmdir "$SD_RO_MNT" 2>/dev/null || true
+    fi
+    if [ "$HAVE_LOCK" = "1" ]; then
+        rm -rf "$LOCK_DIR" 2>/dev/null || true
+    fi
+}
+trap cleanup EXIT INT TERM
+
+need_root() {
+    if [ "$(id -u)" != "0" ]; then
+        die "Must run as root (try: sudo /usr/local/sbin/boot-switch ...)"
+    fi
+}
+
+acquire_lock() {
+    mkdir -p /run 2>/dev/null || true
+    if mkdir "$LOCK_DIR" 2>/dev/null; then
+        printf '%s\n' "$$" > "$LOCK_DIR/pid"
+        HAVE_LOCK=1
+        return 0
+    fi
+    if [ -r "$LOCK_DIR/pid" ]; then
+        old_pid="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+        if [ -n "$old_pid" ] && ! kill -0 "$old_pid" 2>/dev/null; then
+            rm -rf "$LOCK_DIR" 2>/dev/null || true
+            if mkdir "$LOCK_DIR" 2>/dev/null; then
+                printf '%s\n' "$$" > "$LOCK_DIR/pid"
+                HAVE_LOCK=1
+                return 0
+            fi
+        fi
+    fi
+    die "Another boot-switch operation is already running ($LOCK_DIR)"
+}
+
+file_size() {
+    stat -c %s "$1" 2>/dev/null || wc -c < "$1" | tr -d ' \t\r\n'
+}
+
+sha256_of() {
+    sha256sum "$1" 2>/dev/null | awk '{print $1}'
+}
+
+expected_sha() {
+    fname="$1"
+    sums="$DATA_DIR/SHA256SUMS"
+    [ -r "$sums" ] || return 1
+    awk -v f="$fname" '$2 == f || $2 == ("*" f) { print $1; exit }' "$sums"
+}
+
+check_magic() {
+    m="$(dd if="$1" bs=8 count=1 2>/dev/null)"
+    [ "$m" = "ANDROID!" ]
+}
+
+# Dynamically discover the `boot` partition via sysfs PARTNAME=boot
+find_boot_dev() {
+    found=""
+    count=0
+    for u in /sys/class/block/*/uevent; do
+        [ -r "$u" ] || continue
+        if grep -qx 'PARTNAME=boot' "$u" 2>/dev/null; then
+            bdir="${u%/uevent}"
+            bname="${bdir##*/}"
+            found="$bname"
+            count=$((count + 1))
+        fi
+    done
+
+    [ "$count" -eq 1 ] || die "Expected exactly 1 PARTNAME=boot block device, found $count"
+
+    dev=""
+    if [ -b "/dev/$found" ]; then
+        dev="/dev/$found"
+    elif [ -b "/dev/block/$found" ]; then
+        dev="/dev/block/$found"
+    else
+        die "Block device node not found for $found"
+    fi
+
+    # Cross-check udev partlabel symlink if present
+    if [ -L /dev/disk/by-partlabel/boot ]; then
+        bylabel="$(readlink -f /dev/disk/by-partlabel/boot 2>/dev/null || true)"
+        if [ -n "$bylabel" ] && [ "$bylabel" != "$dev" ]; then
+            die "Mismatch: sysfs PARTNAME=boot is $dev but by-partlabel/boot -> $bylabel"
+        fi
+    fi
+
+    sectors="$(cat "/sys/class/block/$found/size" 2>/dev/null || echo 0)"
+    size_bytes=$((sectors * 512))
+    if [ "$size_bytes" -ne "$BOOT_PART_BYTES" ]; then
+        die "Partition $dev size is $size_bytes bytes, expected exact $BOOT_PART_BYTES bytes"
+    fi
+
+    printf '%s\n' "$dev"
+}
+
+verify_image() {
+    fname="$1"
+    fpath="$DATA_DIR/$fname"
+    [ -f "$fpath" ] || { err "Image missing: $fpath"; return 1; }
+
+    sz="$(file_size "$fpath")"
+    if [ "$sz" -ne "$BOOT_PART_BYTES" ]; then
+        err "$fname size=$sz, expected exact $BOOT_PART_BYTES (32 MiB)"
+        return 1
+    fi
+
+    if ! check_magic "$fpath"; then
+        err "$fname does not start with ANDROID! magic"
+        return 1
+    fi
+
+    exp="$(expected_sha "$fname" || true)"
+    if [ -z "$exp" ]; then
+        err "No SHA256SUMS entry for $fname in $DATA_DIR/SHA256SUMS"
+        return 1
+    fi
+
+    got="$(sha256_of "$fpath")"
+    if [ "$got" != "$exp" ]; then
+        err "$fname SHA256 mismatch! expected=$exp got=$got"
+        return 1
+    fi
+
+    return 0
+}
+
+cmd_status() {
+    kv=0
+    [ "${1:-}" = "--kv" ] && kv=1
+    need_root
+
+    boot_dev="$(find_boot_dev)"
+    cur_sha="$(sha256_of "$boot_dev")"
+    and_sha="$(expected_sha boot_android.img || true)"
+    lin_sha="$(expected_sha boot_linux.img || true)"
+
+    cur_os="custom"
+    if [ -n "$and_sha" ] && [ "$cur_sha" = "$and_sha" ]; then
+        cur_os="android"
+    elif [ -n "$lin_sha" ] && [ "$cur_sha" = "$lin_sha" ]; then
+        cur_os="linux"
+    fi
+
+    and_ok="missing"
+    if [ -f "$DATA_DIR/boot_android.img" ]; then
+        if verify_image boot_android.img >/dev/null 2>&1; then
+            and_ok="ok"
+        else
+            and_ok="invalid"
+        fi
+    fi
+
+    lin_ok="missing"
+    if [ -f "$DATA_DIR/boot_linux.img" ]; then
+        if verify_image boot_linux.img >/dev/null 2>&1; then
+            lin_ok="ok"
+        else
+            lin_ok="invalid"
+        fi
+    fi
+
+    if [ "$kv" = "1" ]; then
+        printf 'HOST_OS=linux\n'
+        printf 'BOOT_DEV=%s\n' "$boot_dev"
+        printf 'BOOT_BYTES=%s\n' "$BOOT_PART_BYTES"
+        printf 'CURRENT_BOOT=%s\n' "$cur_os"
+        printf 'CURRENT_SHA256=%s\n' "$cur_sha"
+        printf 'ANDROID_IMG_STATUS=%s\n' "$and_ok"
+        printf 'ANDROID_EXPECTED_SHA256=%s\n' "$and_sha"
+        printf 'LINUX_IMG_STATUS=%s\n' "$lin_ok"
+        printf 'LINUX_EXPECTED_SHA256=%s\n' "$lin_sha"
+    else
+        log "Host OS         : Linux ($(uname -r))"
+        log "Boot partition  : $boot_dev ($BOOT_PART_BYTES bytes)"
+        log "Current boot    : $cur_os"
+        log "Current SHA256  : $cur_sha"
+        log "boot_android.img: $and_ok"
+        log "boot_linux.img  : $lin_ok"
+    fi
+}
+
+cmd_verify() {
+    need_root
+    boot_dev="$(find_boot_dev)"
+    log "Boot partition OK: $boot_dev ($BOOT_PART_BYTES bytes)"
+    verify_image boot_android.img && log "boot_android.img: OK"
+    if [ -f "$DATA_DIR/boot_linux.img" ]; then
+        verify_image boot_linux.img && log "boot_linux.img: OK"
+    else
+        log "boot_linux.img: not stored locally (optional on Linux side)"
+    fi
+}
+
+clean_linux_reboot() {
+    log "Flushing filesystems and rebooting cleanly..."
+    sync
+    # Give GUI/SSH clients a brief moment to display the final message
+    sleep 1
+    if [ -w /proc/sysrq-trigger ]; then
+        echo s > /proc/sysrq-trigger 2>/dev/null || true
+    fi
+    # Best-effort remount root read-only so ext4 journal on SD stays clean
+    mount -o remount,ro / 2>/dev/null || true
+    sync
+    if [ -x /bin/busybox ]; then
+        exec /bin/busybox reboot -f
+    else
+        exec /sbin/reboot -f
+    fi
+}
+
+flash_target() {
+    target_name="$1"
+    no_reboot="$2"
+
+    need_root
+    acquire_lock
+
+    boot_dev="$(find_boot_dev)"
+    log "Target partition verified: $boot_dev ($BOOT_PART_BYTES bytes)"
+
+    log "Verifying $target_name before flashing..."
+    verify_image "$target_name" || die "Pre-flash verification failed for $target_name"
+    exp_sha="$(expected_sha "$target_name")"
+    log "Pre-flash SHA256 OK: $exp_sha"
+
+    cur_sha="$(sha256_of "$boot_dev")"
+    if [ "$cur_sha" = "$exp_sha" ]; then
+        log "Boot partition ALREADY matches $target_name (skipping redundant UFS write)."
+    else
+        log "Flashing $DATA_DIR/$target_name -> $boot_dev (32 MiB)..."
+        dd if="$DATA_DIR/$target_name" of="$boot_dev" bs="$DD_BS" conv=fsync 2>&1 || die "dd write failed!"
+        sync
+        blockdev --flushbufs "$boot_dev" 2>/dev/null || true
+
+        log "Reading back $boot_dev for SHA256 verification..."
+        rb_sha="$(sha256_of "$boot_dev")"
+        if [ "$rb_sha" != "$exp_sha" ]; then
+            err "READBACK SHA256 MISMATCH! expected=$exp_sha got=$rb_sha"
+            if [ "$target_name" != "boot_linux.img" ] && verify_image boot_linux.img >/dev/null 2>&1; then
+                err "Attempting emergency rollback to boot_linux.img (WILL NOT REBOOT)..."
+                dd if="$DATA_DIR/boot_linux.img" of="$boot_dev" bs="$DD_BS" conv=fsync 2>&1 || true
+                sync
+            fi
+            die "Aborted reboot due to readback mismatch!"
+        fi
+        log "Readback SHA256 verified OK: $rb_sha"
+    fi
+
+    if [ "$no_reboot" = "1" ]; then
+        log "Done (--no-reboot specified; system will boot $target_name on next reboot)."
+        return 0
+    fi
+
+    log "REBOOTING into $target_name..."
+    clean_linux_reboot
+}
+
+cmd_sync_from_sd() {
+    need_root
+    acquire_lock
+
+    [ -b /dev/mmcblk0p1 ] || die "/dev/mmcblk0p1 not found"
+    mkdir -p "$SD_RO_MNT" "$DATA_DIR"
+    # Strictly read-only mount to avoid FAT32 metadata conflict with loop backing mount!
+    mount -t vfat -o ro /dev/mmcblk0p1 "$SD_RO_MNT" || die "Failed to mount /dev/mmcblk0p1 read-only"
+    MOUNTED_SD=1
+
+    src_dir="$SD_RO_MNT/boot-switch"
+    [ -f "$src_dir/SHA256SUMS" ] || die "Missing $src_dir/SHA256SUMS on SD card"
+
+    log "Verifying SD /boot-switch/SHA256SUMS (read-only)..."
+    (cd "$src_dir" && sha256sum -c SHA256SUMS) || die "SD card SHA256SUMS check failed!"
+
+    for f in boot_android.img boot_linux.img; do
+        if [ -f "$src_dir/$f" ]; then
+            log "Copying $f -> $DATA_DIR/$f ..."
+            cp -f "$src_dir/$f" "$DATA_DIR/$f.tmp"
+            mv -f "$DATA_DIR/$f.tmp" "$DATA_DIR/$f"
+            chmod 0644 "$DATA_DIR/$f"
+        fi
+    done
+    cp -f "$src_dir/SHA256SUMS" "$DATA_DIR/SHA256SUMS.tmp"
+    mv -f "$DATA_DIR/SHA256SUMS.tmp" "$DATA_DIR/SHA256SUMS"
+    chmod 0644 "$DATA_DIR/SHA256SUMS"
+    sync
+
+    verify_image boot_android.img && log "Synced and verified boot_android.img OK"
+}
+
+CMD="${1:-}"
+[ $# -gt 0 ] && shift
+
+NO_REBOOT=0
+KV=0
+for arg in "$@"; do
+    case "$arg" in
+        --no-reboot) NO_REBOOT=1 ;;
+        --kv)        KV=1 ;;
+        *)           die "Unknown argument: $arg" ;;
+    esac
+done
+
+case "$CMD" in
+    status)
+        if [ "$KV" = "1" ]; then cmd_status --kv; else cmd_status; fi
+        ;;
+    verify)
+        cmd_verify
+        ;;
+    to-android)
+        flash_target boot_android.img "$NO_REBOOT"
+        ;;
+    to-linux)
+        flash_target boot_linux.img "$NO_REBOOT"
+        ;;
+    sync-from-sd)
+        cmd_sync_from_sd
+        ;;
+    *)
+        cat <<'EOF'
+Usage: boot-switch <command> [options]
+
+Commands:
+  status [--kv]               Show boot partition and image SHA256 status
+  verify                      Verify boot partition and stored boot images
+  to-android [--no-reboot]    Flash boot_android.img (verified) and reboot to Android
+  to-linux [--no-reboot]      Restore boot_linux.img (verified) and reboot
+  sync-from-sd                Sync verified boot images read-only from SD /boot-switch/
+EOF
+        exit 1
+        ;;
+esac

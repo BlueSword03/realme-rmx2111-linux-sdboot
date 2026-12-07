@@ -1,0 +1,2 @@
+# Allow Phosh desktop user `rmx` to invoke boot-switch without typing a password.
+rmx ALL=(root) NOPASSWD: /usr/local/sbin/boot-switch

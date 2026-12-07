@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Switch to Android
+Name[zh_CN]=切换到 Android
+Comment=Flash verified Android boot image and reboot RMX2111 into Android 13
+Comment[zh_CN]=校验并刷入 Android 内核后重启回 Android 13
+Exec=/usr/local/bin/switch-to-android-gui
+Icon=switch-to-android
+Terminal=false
+Categories=System;
+StartupNotify=true
+X-Purism-FormFactor=Workstation;Mobile;
