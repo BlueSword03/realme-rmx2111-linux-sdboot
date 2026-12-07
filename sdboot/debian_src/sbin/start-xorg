@@ -1,0 +1,188 @@
+#!/bin/sh
+# Start standard native Xorg (modesetting DRM or fbdev) + libinput touch + XFCE4 on RMX2111.
+#
+# Prerequisites:
+#   - Kernel with CONFIG_VT=y (/dev/tty1)
+#   - /etc/display-mode set to 'native' or 'xorg' (kms-display NOT holding DRM master)
+#
+# Usage:
+#   start-xorg                  # Default: DRM modesetting (no-accel ShadowFB) + portrait
+#   start-xorg --drm            # Explicit DRM modesetting (/dev/dri/card0)
+#   start-xorg --fbdev          # Explicit fbdev (/dev/fb0)
+#   start-xorg --landscape      # Rotate output + touch 90 deg CW via xrandr (modesetting)
+#   start-xorg --stop           # Stop native Xorg + XFCE4 cleanly
+set -u
+
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export HOME="/root"
+export LANG="C.UTF-8"
+
+DRIVER="modesetting"
+LANDSCAPE=0
+STOP_ONLY=0
+
+for arg in "$@"; do
+    case "$arg" in
+        --drm|--modesetting) DRIVER="modesetting" ;;
+        --fbdev)             DRIVER="fbdev" ;;
+        --landscape|-l)      LANDSCAPE=1 ;;
+        --portrait|-p)       LANDSCAPE=0 ;;
+        --stop|stop)         STOP_ONLY=1 ;;
+        -h|--help)
+            sed -n '2,14p' "$0"
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $arg" >&2
+            exit 1
+            ;;
+    esac
+done
+
+stop_xorg() {
+    echo "[xorg] stopping XFCE4 and Xorg ..."
+    pkill -x onboard 2>/dev/null || true
+    pkill -x xfce4-session 2>/dev/null || true
+    pkill -x xfwm4 2>/dev/null || true
+    pkill -x xfce4-panel 2>/dev/null || true
+    pkill -x xfdesktop 2>/dev/null || true
+    pkill -x Xorg 2>/dev/null || true
+    sleep 0.5
+    pkill -9 -x Xorg 2>/dev/null || true
+    rm -f /tmp/.X0-lock /tmp/.X11-unix/X0
+}
+
+if [ "$STOP_ONLY" -eq 1 ]; then
+    stop_xorg
+    exit 0
+fi
+
+# Check kms-display conflict
+if pidof kms-display >/dev/null 2>&1; then
+    echo "[xorg] ERROR: kms-display is currently holding DRM Master on /dev/dri/card0!"
+    echo "[xorg] Do NOT kill kms-display (MTK DRM black-screen rule)."
+    echo "[xorg] Switch to native mode and reboot once:"
+    echo "       display-mode native && /sbin/reboot"
+    exit 1
+fi
+
+if [ ! -e /dev/tty1 ]; then
+    echo "[xorg] ERROR: /dev/tty1 missing (need CONFIG_VT=y kernel)"
+    exit 1
+fi
+
+# Fix MTK/OPLUS touchpanel ABS_MT_WIDTH_MAJOR (min==max) so libinput accepts event2
+[ -x /sbin/fix-touch-abs ] && /sbin/fix-touch-abs || true
+
+# Ensure udevd is running so xf86-input-libinput discovers /dev/input/event*
+if [ -x /lib/systemd/systemd-udevd ] && ! pidof systemd-udevd >/dev/null 2>&1; then
+    /lib/systemd/systemd-udevd --daemon >/tmp/udevd.log 2>&1 || true
+    udevadm trigger --type=subsystems --action=add 2>/dev/null || true
+    udevadm trigger --type=devices    --action=add 2>/dev/null || true
+    udevadm settle --timeout=5 2>/dev/null || true
+fi
+
+stop_xorg
+
+# Generate clean temporary xorg.conf for chosen driver.
+# CRITICAL on MTK 4.14 DRM: ignore phantom writeback connectors (Unknown18-1, Unknown18-2),
+# otherwise modesetting allocates a 1856x2400 FB and triggers "DDP_COMPONENT_DSI0: input relay unfinish"!
+CONF="/tmp/xorg-rmx2111.conf"
+if [ "$DRIVER" = "modesetting" ]; then
+    cat > "$CONF" <<'EOF'
+Section "Monitor"
+    Identifier "IgnoreWB1"
+    Option     "Ignore" "true"
+EndSection
+
+Section "Monitor"
+    Identifier "IgnoreWB2"
+    Option     "Ignore" "true"
+EndSection
+
+Section "Device"
+    Identifier "RMX2111-DRM"
+    Driver     "modesetting"
+    Option     "kmsdev"              "/dev/dri/card0"
+    Option     "AccelMethod"         "none"
+    Option     "ShadowFB"            "true"
+    Option     "SWCursor"            "true"
+    Option     "PageFlip"            "false"
+    Option     "Monitor-Unknown18-1" "IgnoreWB1"
+    Option     "Monitor-Unknown18-2" "IgnoreWB2"
+EndSection
+
+Section "Screen"
+    Identifier "DefaultScreen"
+    Device     "RMX2111-DRM"
+    DefaultDepth 24
+EndSection
+EOF
+else
+    cat > "$CONF" <<'EOF'
+Section "Device"
+    Identifier "RMX2111-FBDEV"
+    Driver     "fbdev"
+    Option     "fbdev"    "/dev/fb0"
+    Option     "ShadowFB" "true"
+EndSection
+
+Section "Screen"
+    Identifier "DefaultScreen"
+    Device     "RMX2111-FBDEV"
+    DefaultDepth 24
+EndSection
+EOF
+fi
+
+echo "[xorg] starting Xorg :0 vt1 (driver=$DRIVER, conf=$CONF) ..."
+rm -f /tmp/xorg.log
+nohup /usr/lib/xorg/Xorg :0 vt1 -keeptty -novtswitch -config "$CONF" -logfile /tmp/xorg.log -nolisten tcp >/tmp/xorg-stdout.log 2>&1 </dev/null &
+XORG_PID=$!
+
+i=0
+while [ ! -S /tmp/.X11-unix/X0 ] && [ $i -lt 80 ]; do
+    if ! kill -0 "$XORG_PID" 2>/dev/null; then
+        echo "[xorg] ERROR: Xorg exited early! Last 30 lines of /tmp/xorg.log:"
+        tail -n 30 /tmp/xorg.log /tmp/xorg-stdout.log 2>/dev/null
+        exit 1
+    fi
+    sleep 0.1
+    i=$((i + 1))
+done
+
+if [ ! -S /tmp/.X11-unix/X0 ]; then
+    echo "[xorg] ERROR: Xorg socket /tmp/.X11-unix/X0 timed out"
+    tail -n 30 /tmp/xorg.log 2>/dev/null
+    exit 1
+fi
+
+export DISPLAY=":0"
+export XDG_RUNTIME_DIR="/run/user/0"
+mkdir -p "$XDG_RUNTIME_DIR"
+chmod 0700 "$XDG_RUNTIME_DIR"
+
+echo "[xorg] Xorg :0 is UP! Checking outputs & input devices ..."
+xrandr --query 2>&1 | head -n 10 || true
+
+if [ "$LANDSCAPE" -eq 1 ]; then
+    OUT="$(xrandr --query 2>/dev/null | awk '/ connected/{print $1; exit}')"
+    if [ -n "$OUT" ]; then
+        xrandr --output "$OUT" --rotate right 2>/dev/null || true
+    fi
+fi
+
+echo "[xorg] launching XFCE4 session ..."
+nohup env -u DBUS_SESSION_BUS_ADDRESS -u SESSION_MANAGER \
+    DISPLAY=":0" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" HOME="/root" PATH="$PATH" \
+    dbus-run-session -- startxfce4 >/tmp/xfce4-xorg.log 2>&1 </dev/null &
+
+if command -v onboard >/dev/null 2>&1; then
+    (
+        sleep 5
+        pgrep -x onboard >/dev/null 2>&1 || \
+            DISPLAY=":0" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" nohup onboard >/tmp/onboard.log 2>&1 </dev/null &
+    ) &
+fi
+
+echo "[xorg] STARTED (driver=$DRIVER). Logs: /tmp/xorg.log /tmp/xfce4-xorg.log"

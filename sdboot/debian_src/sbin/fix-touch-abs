@@ -1,0 +1,54 @@
+#!/usr/bin/env python3
+"""Fix RMX2111 touchpanel EV_ABS axes where min == max (e.g. ABS_MT_WIDTH_MAJOR=0..0)
+so libinput accepts /dev/input/event2 on both standard Xorg and Wayland."""
+import fcntl, glob, os, struct
+
+EVIOCGABS_BASE = 0x80184540  # _IOR('E', 0x40 + axis, struct input_absinfo[24])
+EVIOCSABS_BASE = 0x401845C0  # _IOW('E', 0xc0 + axis, struct input_absinfo[24])
+
+# MT axes that vendor touch drivers sometimes register with min == max == 0
+CHECK_AXES = [
+    (0x30, "ABS_MT_TOUCH_MAJOR", 0, 255),
+    (0x31, "ABS_MT_TOUCH_MINOR", 0, 255),
+    (0x32, "ABS_MT_WIDTH_MAJOR", 0, 255),
+    (0x33, "ABS_MT_WIDTH_MINOR", 0, 255),
+    (0x3A, "ABS_MT_PRESSURE",    0, 255),
+]
+
+for ev_sys in sorted(glob.glob("/sys/class/input/event*")):
+    name_path = os.path.join(ev_sys, "device", "name")
+    if not os.path.isfile(name_path):
+        continue
+    name = open(name_path, "r", errors="ignore").read().strip()
+    if "touch" not in name.lower():
+        continue
+    dev_path = "/dev/input/" + os.path.basename(ev_sys)
+    try:
+        fd = os.open(dev_path, os.O_RDWR)
+    except OSError as e:
+        print(f"[fix-touch-abs] cannot open {dev_path}: {e}")
+        continue
+    try:
+        # Read ABS capability bitmask from sysfs to only patch axes actually advertised
+        abs_caps_path = os.path.join(ev_sys, "device", "capabilities", "abs")
+        abs_mask = 0
+        if os.path.isfile(abs_caps_path):
+            words = open(abs_caps_path).read().strip().split()
+            for w in words:
+                abs_mask = (abs_mask << 64) | int(w, 16)
+
+        for code, cname, new_min, new_max in CHECK_AXES:
+            if abs_mask and not (abs_mask & (1 << code)):
+                continue
+            buf = bytearray(24)
+            try:
+                fcntl.ioctl(fd, EVIOCGABS_BASE + code, buf, True)
+            except OSError:
+                continue
+            val, mn, mx, fuzz, flat, res = struct.unpack("6i", buf)
+            if mn == mx:
+                new_buf = struct.pack("6i", val, new_min, new_max, fuzz, flat, res)
+                fcntl.ioctl(fd, EVIOCSABS_BASE + code, new_buf)
+                print(f"[fix-touch-abs] {dev_path} ({name}): {cname} {mn}..{mx} -> {new_min}..{new_max}")
+    finally:
+        os.close(fd)

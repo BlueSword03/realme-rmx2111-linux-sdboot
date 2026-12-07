@@ -1,0 +1,3 @@
+# Fix MTK/OPLUS RMX2111 touchpanel reporting min==max (0..0) on ABS_MT_WIDTH_MAJOR (0x32),
+# which causes libinput to reject /dev/input/event2 on both standard Xorg and Wayland.
+ACTION=="add|change", KERNEL=="event*", ATTRS{name}=="touchpanel", ENV{EVDEV_ABS_30}="0:255", ENV{EVDEV_ABS_32}="0:255", IMPORT{builtin}="keyboard"

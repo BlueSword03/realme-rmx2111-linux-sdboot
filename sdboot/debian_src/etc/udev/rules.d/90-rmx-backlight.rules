@@ -1,0 +1,3 @@
+# Allow video group (rmx) to write LCD backlight sysfs nodes directly
+ACTION=="add|change", SUBSYSTEM=="backlight", KERNEL=="lcd-backlight", RUN+="/bin/chgrp video /sys%p/brightness", RUN+="/bin/chmod 0664 /sys%p/brightness"
+ACTION=="add|change", SUBSYSTEM=="leds", KERNEL=="lcd-backlight", RUN+="/bin/chgrp video /sys%p/brightness", RUN+="/bin/chmod 0664 /sys%p/brightness"

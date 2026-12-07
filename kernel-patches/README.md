@@ -79,6 +79,54 @@ typedef int vm_fault_t;
 
 ---
 
+## 5. DRM GEM PRIME 非 ION dma-buf 回退（Wayland / wlroots）
+
+**文件**：`drivers/gpu/drm/mediatek/mtk_drm_gem.c`
+
+**原因**：`phoc`/`wlroots` 导出标准 GEM/dumb dma-buf 并通过 `PRIME_FD_TO_HANDLE` 重新导入时，`mtk_gem_ion_import_dma_buf()` 会对非 ION buffer 返回错误，导致 `mtk_gem_prime_import()` 直接失败。
+
+**改法**：ION 导入失败时安全回退到通用 `drm_gem_prime_import()`，同时补齐 `IS_ERR(handle)` 检查与错误路径句柄释放。
+
+---
+
+## 6. 标准 Linux `power_supply` ABI 适配（`oplus_charger.std_psy=1`）
+
+**文件**：`drivers/power/oplus/oplus_charger.c`
+
+**原因**：OPLUS 原厂驱动为兼容 Android HAL，`voltage_now`/`current_now`/`current_max` 以 mV/mA 上报，`charge_now` 实际返回 VBUS 电压（mV），直接喂给 Debian 原生 `upower` 会导致电量与电压异常。
+
+**改法**：新增内核 cmdline 开关 `oplus_charger.std_psy=1`（默认 0，不影响原厂 Android），开启时将 `voltage_now`/`voltage_min` 换算为 µV、`current_now`/`current_max` 换算为 µA，并按 `ui_soc * batt_fcc * 10` 上报与 `charge_full` 一致的 `charge_now`/`charge_counter`（µAh）。
+
+---
+
+## 7. 标准 `/sys/class/backlight/lcd-backlight` 与 DPMS 亮屏背光恢复（`leds_mtk_disp.std_bl=1`）
+
+**文件**：`drivers/misc/mediatek/leds/leds-mtk-disp.c`
+
+**改法**：
+- 新增 `leds_mtk_disp.std_bl=1`，同步注册标准 `/sys/class/backlight/lcd-backlight`（`max_brightness=4095`）并与 `leds/lcd-backlight` 双向同步；
+- 提供 `mtk_disp_leds_restore_backlight()` / `mtk_disp_leds_cancel_restore()` 钩子，在 DRM 亮屏后延时 80 ms 重置 `brightness`/`conf.level` 缓存并重发 `lcm_setbacklight_cmdq`，解决 NT36672C 面板下电再上电后内部背光寄存器归零的问题。
+
+---
+
+## 8. DRM DPMS 唤醒补发触屏 `FB_BLANK_UNBLANK`（`rmx_linux_dpms=1`）
+
+**文件**：`drivers/gpu/drm/mediatek/mtk_dsi.c`
+
+**改法**：新增 `rmx_linux_dpms=1`，在 `mtk_output_dsi_disable()` 中取消挂起的背光恢复并失效背光缓存；在 `mtk_output_dsi_enable()` 非 Doze 正常唤醒后补发 `FB_EARLY_EVENT_BLANK` / `FB_EVENT_BLANK`（`FB_BLANK_UNBLANK`）以唤醒 Novatek 触屏并触发背光恢复。
+
+---
+
+## 9. `backlight.c` `fb_notifier_callback` 空指针判空修复
+
+**文件**：`drivers/video/backlight/backlight.c`
+
+**原因**：MTK 面板驱动在 `lcm_disable` 等路径发送 `fb_notifier_call_chain` 时 `event.info = NULL`；Linux 4.14 原生 `backlight.c` 未判空即解引用 `evdata->info->node`，注册 `backlight` 类设备后一息屏即触发内核空指针 panic。
+
+**改法**：在 `fb_notifier_callback()` 访问 `evdata->info->node` 前增加 `if (!evdata || !evdata->info) return 0;`。
+
+---
+
 ## 应用方式
 
 改动很小，直接改文件即可，不值得维护 patch 文件。改完确认：

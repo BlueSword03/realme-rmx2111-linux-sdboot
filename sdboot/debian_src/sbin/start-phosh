@@ -1,0 +1,220 @@
+#!/bin/sh
+# Start Phosh (phoc + phosh + squeekboard) on RMX2111 with A76 big-core affinity,
+# animations disabled, D-Bus env propagation, and anti-blank/anti-lock settings.
+#
+# Usage:
+#   start-phosh          # Start Phosh desktop (default)
+#   start-phosh stop     # Stop Phosh / phoc / squeekboard
+set -u
+
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+stop_phosh() {
+    pkill -x phoc 2>/dev/null || true
+    pkill -x phosh 2>/dev/null || true
+    pkill -x squeekboard 2>/dev/null || true
+    pkill -f rmx-brightness-daemon 2>/dev/null || true
+    pkill -f rmx-session-daemon 2>/dev/null || true
+    pkill -x sway 2>/dev/null || true
+    pkill -x weston 2>/dev/null || true
+    pkill -x wvkbd-mobintl 2>/dev/null || true
+    pkill -x Xwayland 2>/dev/null || true
+}
+
+if [ "${1:-}" = "stop" ] || [ "${1:-}" = "--stop" ]; then
+    echo "[phosh] stopping Phosh ..."
+    stop_phosh
+    exit 0
+fi
+
+if pidof kms-display >/dev/null 2>&1; then
+    echo "[phosh] ERROR: kms-display is currently holding DRM Master on /dev/dri/card0!"
+    echo "[phosh] Switch to phosh mode and reboot once:"
+    echo "        display-mode phosh && /sbin/reboot"
+    exit 1
+fi
+
+if [ ! -e /dev/tty1 ]; then
+    echo "[phosh] ERROR: /dev/tty1 missing (need CONFIG_VT=y kernel)"
+    exit 1
+fi
+
+if [ ! -x /usr/bin/phoc ] || [ ! -x /usr/libexec/phosh ]; then
+    echo "[phosh] ERROR: phoc/phosh not installed yet."
+    echo "[phosh] Install with:"
+    echo "        apt-get update && apt-get install -y --no-install-recommends phosh phoc squeekboard gnome-settings-daemon-common seatd udev xwayland libglib2.0-bin dconf-cli"
+    exit 1
+fi
+
+stop_phosh
+sleep 0.5
+
+[ -x /sbin/fix-touch-abs ] && /sbin/fix-touch-abs || true
+pidof systemd-udevd >/dev/null 2>&1 || {
+    [ -x /lib/systemd/systemd-udevd ] && /lib/systemd/systemd-udevd --daemon >/tmp/udevd.log 2>&1 || true
+    udevadm trigger --type=subsystems --action=add 2>/dev/null || true
+    udevadm trigger --type=devices    --action=add 2>/dev/null || true
+    udevadm settle --timeout=5 2>/dev/null || true
+}
+
+mkdir -p /run/dbus
+[ -S /run/dbus/system_bus_socket ] || dbus-daemon --system --fork 2>/dev/null || true
+
+# Start elogind (provides org.freedesktop.login1 + PolKit session without systemd)
+if [ -x /lib/elogind/elogind ]; then
+    if [ -f /etc/pam.d/runuser ] && [ -e /lib/aarch64-linux-gnu/security/pam_elogind.so ]; then
+        grep -q pam_elogind /etc/pam.d/runuser 2>/dev/null || \
+            printf '\n-session\toptional\tpam_elogind.so\n' >> /etc/pam.d/runuser
+    fi
+    if ! pidof elogind-daemon >/dev/null 2>&1; then
+        /lib/elogind/elogind --daemon >/tmp/elogind.log 2>&1 || true
+        sleep 0.3
+    fi
+fi
+
+# Allow video group (rmx) to control panel backlight sysfs directly
+for bl in /sys/class/backlight/lcd-backlight/brightness /sys/class/leds/lcd-backlight/brightness; do
+    if [ -e "$bl" ]; then
+        chgrp video "$bl" 2>/dev/null || true
+        chmod 0664 "$bl" 2>/dev/null || true
+    fi
+done
+
+# Start UPower daemon (non-systemd) for Phosh top-bar battery & power info
+if [ -x /usr/libexec/upowerd ] && ! pidof upowerd >/dev/null 2>&1; then
+    /usr/libexec/upowerd >/tmp/upowerd.log 2>&1 &
+    sleep 0.3
+fi
+
+# Start low-battery safety guard (<=3% Discharging -> sync + poweroff)
+if [ -x /sbin/rmx-lowbatt-guard ]; then
+    /sbin/rmx-lowbatt-guard >/dev/null 2>&1 &
+fi
+
+if ! id rmx >/dev/null 2>&1; then
+    useradd -m -s /bin/bash rmx
+    if command -v chpasswd >/dev/null 2>&1; then
+        echo "rmx:rmx2111" | chpasswd
+    fi
+fi
+for g in video input render tty audio sudo; do
+    getent group "$g" >/dev/null && usermod -aG "$g" rmx
+done
+UID_RMX=$(id -u rmx)
+
+mkdir -p "/run/user/$UID_RMX" /home/rmx/.config/phosh /home/rmx/.config/gtk-3.0 /home/rmx/.config/gtk-4.0 /tmp/.X11-unix
+chmod 0700 "/run/user/$UID_RMX"
+chmod 1777 /tmp/.X11-unix
+
+cat > /home/rmx/.config/phosh/phoc.ini <<'PHOCEOF'
+[core]
+xwayland=true
+
+[output:Writeback-1]
+enable=false
+
+[output:Writeback-2]
+enable=false
+PHOCEOF
+
+printf '[Settings]\ngtk-enable-animations=0\n' > /home/rmx/.config/gtk-3.0/settings.ini
+printf '[Settings]\ngtk-enable-animations=0\n' > /home/rmx/.config/gtk-4.0/settings.ini
+
+cat > /home/rmx/.config/phosh/run-phosh.sh <<'RUNEOF'
+#!/bin/sh
+export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}"
+export DISPLAY="${DISPLAY:-:0}"
+export GDK_BACKEND=wayland
+export QT_QPA_PLATFORM=wayland
+export GSK_RENDERER=cairo
+export XDG_CURRENT_DESKTOP=Phosh:GNOME
+export XDG_SESSION_TYPE=wayland
+export LANG=C.UTF-8
+
+dbus-update-activation-environment \
+    WAYLAND_DISPLAY DISPLAY GDK_BACKEND QT_QPA_PLATFORM GSK_RENDERER \
+    XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_RUNTIME_DIR 2>/dev/null || true
+
+gsettings set org.gnome.desktop.input-sources sources "[('xkb', 'us')]" 2>/dev/null || true
+gsettings set org.gnome.desktop.a11y.applications screen-keyboard-enabled true 2>/dev/null || true
+gsettings set org.gnome.desktop.interface enable-animations false 2>/dev/null || true
+gsettings set org.gnome.desktop.session idle-delay 0 2>/dev/null || true
+gsettings set org.gnome.desktop.screensaver idle-activation-enabled false 2>/dev/null || true
+gsettings set org.gnome.desktop.screensaver lock-enabled false 2>/dev/null || true
+gsettings set org.gnome.settings-daemon.plugins.power idle-dim false 2>/dev/null || true
+gsettings set org.gnome.settings-daemon.plugins.power sleep-inactive-ac-type 'nothing' 2>/dev/null || true
+gsettings set org.gnome.settings-daemon.plugins.power sleep-inactive-battery-type 'nothing' 2>/dev/null || true
+
+if [ -x /sbin/rmx-brightness-daemon ]; then
+    /sbin/rmx-brightness-daemon >/tmp/rmx-brightness.log 2>&1 &
+fi
+if [ -x /sbin/rmx-session-daemon ]; then
+    /sbin/rmx-session-daemon >/tmp/rmx-session.log 2>&1 &
+fi
+sleep 0.4
+if [ -x /usr/bin/squeekboard ]; then
+    squeekboard >/tmp/squeekboard.log 2>&1 &
+fi
+PHOSH_ARGS=""
+/usr/libexec/phosh --help 2>&1 | grep -q -- --unlocked && PHOSH_ARGS="--unlocked"
+exec /usr/libexec/phosh $PHOSH_ARGS >/tmp/phosh.log 2>&1
+RUNEOF
+
+chmod 755 /home/rmx/.config/phosh/run-phosh.sh
+chown -R rmx:rmx "/run/user/$UID_RMX" /home/rmx/.config
+rm -f /tmp/phoc.log /tmp/phosh.log /tmp/squeekboard.log
+
+printf '\033[9;0]\033[14;0]' >/dev/tty1 2>/dev/null || true
+
+pkill -x seatd 2>/dev/null || true
+sleep 0.2
+rm -f /run/seatd.sock
+/usr/sbin/seatd -g video >/tmp/seatd.log 2>&1 &
+sleep 0.3
+
+(
+    unset XDG_SESSION_ID
+    [ -w /sys/fs/cgroup/elogind/tasks ] && echo $$ > /sys/fs/cgroup/elogind/tasks 2>/dev/null || true
+    export XDG_SESSION_TYPE=wayland
+    export XDG_SEAT=seat0
+    export XDG_VTNR=1
+    export XDG_SESSION_CLASS=user
+
+    exec runuser -u rmx -- env \
+        WLR_RENDERER=pixman \
+        WLR_BACKENDS=drm,libinput \
+        WLR_NO_HARDWARE_CURSORS=1 \
+        WLR_LIBINPUT_NO_DEVICES=1 \
+        LIBSEAT_BACKEND=seatd \
+        XDG_RUNTIME_DIR="/run/user/$UID_RMX" \
+        XDG_VTNR=1 \
+        XDG_SEAT=seat0 \
+        HOME=/home/rmx \
+        GDK_BACKEND=wayland \
+        QT_QPA_PLATFORM=wayland \
+        GSK_RENDERER=cairo \
+        XDG_CURRENT_DESKTOP=Phosh:GNOME \
+        XDG_SESSION_TYPE=wayland \
+        dbus-run-session -- /usr/bin/phoc -C /home/rmx/.config/phosh/phoc.ini -E /home/rmx/.config/phosh/run-phosh.sh
+) >/tmp/phoc.log 2>&1 </dev/null &
+
+PHOC_PID=""
+PHOSH_PID=""
+i=0
+while [ "$i" -lt 30 ]; do
+    PHOC_PID=$(pidof phoc 2>/dev/null || true)
+    PHOSH_PID=$(pidof phosh 2>/dev/null || true)
+    [ -n "$PHOC_PID" ] && [ -n "$PHOSH_PID" ] && break
+    sleep 0.5
+    i=$((i + 1))
+done
+
+sleep 1
+for p in $PHOC_PID $PHOSH_PID; do
+    taskset -ap c0 "$p" >/dev/null 2>&1 || taskset -p c0 "$p" >/dev/null 2>&1 || true
+done
+
+echo "[phosh] started (phoc=${PHOC_PID:-none}, phosh=${PHOSH_PID:-none})"
+for p in $PHOC_PID $PHOSH_PID; do taskset -p "$p" 2>&1 || true; done
+ps -ef | grep -E 'phoc|phosh|squeekboard|seatd' | grep -v grep
+tail -n 15 /tmp/phoc.log /tmp/phosh.log /tmp/squeekboard.log 2>&1

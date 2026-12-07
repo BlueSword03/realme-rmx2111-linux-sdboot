@@ -1,0 +1,33 @@
+#!/bin/sh
+# Switch RMX2111 Debian 12 display mode on next boot.
+#
+# Usage:
+#   display-mode          # show current mode
+#   display-mode panel    # kms-display + 3x3 touch control panel (default)
+#   display-mode native   # leave /dev/dri/card0 & /dev/fb0 free for manual Xorg/Wayland tests
+#   display-mode xorg     # auto-start standard Xorg + XFCE4 at boot
+#   display-mode wayland  # auto-start standard Wayland at boot
+#   display-mode phosh    # auto-start Phosh mobile desktop at boot
+set -eu
+
+FILE="/etc/display-mode"
+
+if [ $# -eq 0 ]; then
+    cur="panel"
+    [ -r "$FILE" ] && cur="$(head -n 1 "$FILE" | tr -d ' \t\r\n')"
+    echo "Current display-mode: ${cur:-panel}"
+    echo "Available modes: panel | native | xorg | wayland | phosh"
+    exit 0
+fi
+
+case "$1" in
+    panel|native|xorg|wayland|phosh)
+        printf '%s\n' "$1" > "$FILE"
+        sync
+        echo "Set display-mode -> $1 (takes effect after /sbin/reboot)"
+        ;;
+    *)
+        echo "Usage: $0 [panel|native|xorg|wayland|phosh]" >&2
+        exit 1
+        ;;
+esac

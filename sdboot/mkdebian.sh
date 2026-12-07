@@ -145,9 +145,30 @@ overlay() {
     # Debian 专属 /init、firstboot 与 XFCE 桌面启停脚本
     install -m 0755 "$DSRC/init" "$RFS/init"
     install -m 0755 "$DSRC/sbin/debian-firstboot" "$RFS/sbin/debian-firstboot"
-    for f in start-xfce stop-xfce reboot poweroff; do
+    for f in start-xfce stop-xfce display-mode start-xorg start-wayland start-phosh fix-touch-abs rmx-brightness-daemon rmx-lowbatt-guard rmx-session-daemon reboot poweroff; do
         [[ -f "$DSRC/sbin/$f" ]] && install -m 0755 "$DSRC/sbin/$f" "$RFS/sbin/$f"
     done
+    if [[ -x "$RFS/sbin/start-phosh" ]]; then
+        mkdir -p "$RFS/usr/local/sbin"
+        ln -sf /sbin/start-phosh "$RFS/usr/local/sbin/start-phosh"
+    fi
+    if [[ -n "${DEFAULT_DISPLAY_MODE:-}" ]]; then
+        printf '%s\n' "$DEFAULT_DISPLAY_MODE" > "$RFS/etc/display-mode"
+    fi
+    for rule in 61-rmx2111-touch.rules 90-rmx-backlight.rules; do
+        if [[ -f "$DSRC/etc/udev/rules.d/$rule" ]]; then
+            mkdir -p "$RFS/etc/udev/rules.d"
+            install -m 0644 "$DSRC/etc/udev/rules.d/$rule" "$RFS/etc/udev/rules.d/$rule"
+        fi
+    done
+    if [[ -f "$DSRC/etc/elogind/logind.conf.d/10-rmx2111.conf" ]]; then
+        mkdir -p "$RFS/etc/elogind/logind.conf.d"
+        install -m 0644 "$DSRC/etc/elogind/logind.conf.d/10-rmx2111.conf" "$RFS/etc/elogind/logind.conf.d/10-rmx2111.conf"
+    fi
+    if [[ -f "$DSRC/etc/polkit-1/rules.d/50-rmx-power.rules" ]]; then
+        mkdir -p "$RFS/etc/polkit-1/rules.d"
+        install -m 0644 "$DSRC/etc/polkit-1/rules.d/50-rmx-power.rules" "$RFS/etc/polkit-1/rules.d/50-rmx-power.rules"
+    fi
     [[ -f "$REPO/gfx/x11-kms-bridge.c" ]] && install -m 0644 "$REPO/gfx/x11-kms-bridge.c" "$RFS/opt/kms/x11-kms-bridge.c"
 
     # CONSYS/WMT + gen4m Wi-Fi 固件

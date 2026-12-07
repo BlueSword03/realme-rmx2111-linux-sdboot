@@ -1,0 +1,203 @@
+#!/usr/bin/env python3
+"""Lightweight org.gnome.SettingsDaemon.Power.Screen D-Bus service for Phosh on RMX2111.
+
+Bridges Phosh's quick-settings brightness slider (0..100 int32) to
+/sys/class/backlight/lcd-backlight (fallback: /sys/class/leds/lcd-backlight),
+with perceptual gamma curve, non-zero minimum floor, and debounced persistence.
+"""
+import math
+import os
+import signal
+import sys
+
+import dbus
+import dbus.mainloop.glib
+import dbus.service
+from gi.repository import GLib
+
+BUS_NAME = "org.gnome.SettingsDaemon.Power"
+OBJ_PATH = "/org/gnome/SettingsDaemon/Power"
+SCREEN_IFACE = "org.gnome.SettingsDaemon.Power.Screen"
+PROPS_IFACE = "org.freedesktop.DBus.Properties"
+
+GAMMA = 1.8
+DEFAULT_PCT = 65
+STATE_FILE = os.path.expanduser("~/.config/phosh/brightness")
+
+CANDIDATES = (
+    "/sys/class/backlight/lcd-backlight",
+    "/sys/class/leds/lcd-backlight",
+)
+
+
+def find_backlight_dir():
+    for d in CANDIDATES:
+        if os.path.isfile(os.path.join(d, "brightness")) and os.path.isfile(
+            os.path.join(d, "max_brightness")
+        ):
+            return d
+    return None
+
+
+def read_int(path, default=0):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return int(f.read().strip())
+    except Exception:
+        return default
+
+
+class BrightnessBackend:
+    def __init__(self):
+        self.base = find_backlight_dir()
+        if not self.base:
+            raise RuntimeError("No lcd-backlight sysfs device found")
+        self.max_hw = max(1, read_int(os.path.join(self.base, "max_brightness"), 4095))
+        # Floor at ~1% (min 25 for 4095) so dragging slider all the way left never blacks out screen.
+        self.min_hw = max(1, min(self.max_hw, max(25, self.max_hw // 100)))
+        self.pct = DEFAULT_PCT
+        self._save_src = None
+        self._init_level()
+
+    def pct_to_hw(self, pct):
+        pct = max(0, min(100, int(pct)))
+        if pct == 0:
+            return self.min_hw
+        if pct == 100:
+            return self.max_hw
+        frac = (pct / 100.0) ** GAMMA
+        hw = int(round(self.min_hw + frac * (self.max_hw - self.min_hw)))
+        return max(self.min_hw, min(self.max_hw, hw))
+
+    def hw_to_pct(self, hw):
+        if hw <= self.min_hw:
+            return 0
+        if hw >= self.max_hw:
+            return 100
+        frac = (hw - self.min_hw) / float(self.max_hw - self.min_hw)
+        return max(0, min(100, int(round((frac ** (1.0 / GAMMA)) * 100.0))))
+
+    def _write_hw(self, hw):
+        path = os.path.join(self.base, "brightness")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(f"{hw}\n")
+
+    def _init_level(self):
+        saved = None
+        if os.path.isfile(STATE_FILE):
+            val = read_int(STATE_FILE, -1)
+            if 0 <= val <= 100:
+                saved = val
+        if saved is not None:
+            self.pct = saved
+        else:
+            cur_hw = read_int(os.path.join(self.base, "brightness"), self.max_hw)
+            # If boot defaulted to max (4095), start at a comfortable DEFAULT_PCT
+            self.pct = DEFAULT_PCT if cur_hw >= self.max_hw else self.hw_to_pct(cur_hw)
+        try:
+            self._write_hw(self.pct_to_hw(self.pct))
+        except Exception as e:
+            sys.stderr.write(f"[rmx-brightness] init write failed ({self.base}): {e}\n")
+            sys.stderr.flush()
+
+    def _flush_state(self):
+        self._save_src = None
+        try:
+            os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
+            tmp = STATE_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(f"{self.pct}\n")
+            os.replace(tmp, STATE_FILE)
+        except Exception as e:
+            sys.stderr.write(f"[rmx-brightness] save state failed: {e}\n")
+        return False
+
+    def schedule_save(self):
+        if self._save_src is not None:
+            GLib.source_remove(self._save_src)
+        self._save_src = GLib.timeout_add(1000, self._flush_state)
+
+    def get_pct(self):
+        return int(self.pct)
+
+    def set_pct(self, pct):
+        pct = max(0, min(100, int(pct)))
+        hw = self.pct_to_hw(pct)
+        self._write_hw(hw)
+        self.pct = pct
+        self.schedule_save()
+        return self.pct
+
+
+class PowerScreenService(dbus.service.Object):
+    def __init__(self, bus, backend):
+        super().__init__(bus, OBJ_PATH)
+        self.backend = backend
+
+    @dbus.service.method(PROPS_IFACE, in_signature="ss", out_signature="v")
+    def Get(self, interface, prop):
+        if interface == SCREEN_IFACE and prop == "Brightness":
+            return dbus.Int32(self.backend.get_pct())
+        raise dbus.exceptions.DBusException(
+            f"org.freedesktop.DBus.Error.InvalidArgs: Unknown property {interface}.{prop}"
+        )
+
+    @dbus.service.method(PROPS_IFACE, in_signature="s", out_signature="a{sv}")
+    def GetAll(self, interface):
+        if interface == SCREEN_IFACE:
+            return {"Brightness": dbus.Int32(self.backend.get_pct())}
+        return {}
+
+    @dbus.service.method(PROPS_IFACE, in_signature="ssv", out_signature="")
+    def Set(self, interface, prop, value):
+        if interface == SCREEN_IFACE and prop == "Brightness":
+            new_pct = self.backend.set_pct(int(value))
+            self.PropertiesChanged(
+                SCREEN_IFACE, {"Brightness": dbus.Int32(new_pct)}, []
+            )
+            return
+        raise dbus.exceptions.DBusException(
+            f"org.freedesktop.DBus.Error.InvalidArgs: Unknown property {interface}.{prop}"
+        )
+
+    @dbus.service.signal(PROPS_IFACE, signature="sa{sv}as")
+    def PropertiesChanged(self, interface, changed, invalidated):
+        pass
+
+    @dbus.service.method(SCREEN_IFACE, in_signature="", out_signature="is")
+    def StepUp(self):
+        new_pct = self.backend.set_pct(self.backend.get_pct() + 5)
+        self.PropertiesChanged(SCREEN_IFACE, {"Brightness": dbus.Int32(new_pct)}, [])
+        return dbus.Int32(new_pct), dbus.String("DSI-1")
+
+    @dbus.service.method(SCREEN_IFACE, in_signature="", out_signature="is")
+    def StepDown(self):
+        new_pct = self.backend.set_pct(self.backend.get_pct() - 5)
+        self.PropertiesChanged(SCREEN_IFACE, {"Brightness": dbus.Int32(new_pct)}, [])
+        return dbus.Int32(new_pct), dbus.String("DSI-1")
+
+
+def main():
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    bus = dbus.SessionBus()
+    backend = BrightnessBackend()
+    bus_name = dbus.service.BusName(
+        BUS_NAME, bus, allow_replacement=True, replace_existing=True
+    )
+    service = PowerScreenService(bus, backend)
+    sys.stdout.write(
+        f"[rmx-brightness] serving {BUS_NAME} via {backend.base} "
+        f"(max={backend.max_hw}, min={backend.min_hw}, init={backend.pct}%)\n"
+    )
+    sys.stdout.flush()
+
+    loop = GLib.MainLoop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, loop.quit)
+    loop.run()
+    # Keep references alive for linters / GC safety
+    del service, bus_name
+
+
+if __name__ == "__main__":
+    main()

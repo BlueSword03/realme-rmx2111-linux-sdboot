@@ -1,0 +1,51 @@
+#!/bin/sh
+# Low-battery safety guard for RMX2111 SD-Boot Linux.
+# Prevents hard power-cut corruption of SD card ext4 rootfs by cleanly syncing
+# and powering off when capacity <= THRESHOLD% while Discharging for 2 consecutive checks.
+set -u
+
+THRESHOLD="${RMX_LOWBATT_PCT:-3}"
+INTERVAL="${RMX_LOWBATT_INTERVAL:-15}"
+PSY="/sys/class/power_supply/battery"
+LOG="/tmp/rmx-lowbatt-guard.log"
+PIDFILE="/run/rmx-lowbatt-guard.pid"
+
+if [ -r "$PIDFILE" ]; then
+    OLD_PID="$(cat "$PIDFILE" 2>/dev/null || true)"
+    if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then
+        exit 0
+    fi
+fi
+echo "$$" > "$PIDFILE" 2>/dev/null || true
+
+log() {
+    local msg
+    msg="[rmx-lowbatt-guard] $(date '+%F %T') $*"
+    echo "$msg" >> "$LOG" 2>/dev/null || true
+    [ -w /dev/kmsg ] && echo "$msg" > /dev/kmsg 2>/dev/null || true
+}
+
+log "started (threshold=${THRESHOLD}%, interval=${INTERVAL}s)"
+
+LOW_HITS=0
+while true; do
+    if [ -r "$PSY/capacity" ] && [ -r "$PSY/status" ]; then
+        CAP="$(cat "$PSY/capacity" 2>/dev/null | tr -dc '0-9')"
+        STAT="$(cat "$PSY/status" 2>/dev/null | tr -d ' \t\r\n')"
+        if [ -n "$CAP" ] && [ "$STAT" = "Discharging" ] && [ "$CAP" -le "$THRESHOLD" ]; then
+            LOW_HITS=$((LOW_HITS + 1))
+            log "WARNING: battery=${CAP}% status=${STAT} (hit ${LOW_HITS}/2)"
+            if [ "$LOW_HITS" -ge 2 ]; then
+                log "CRITICAL: battery=${CAP}% <= ${THRESHOLD}%, syncing filesystems and powering off!"
+                sync
+                sync
+                sleep 1
+                /sbin/poweroff -f 2>/dev/null || /sbin/poweroff 2>/dev/null || poweroff -f
+                exit 0
+            fi
+        else
+            LOW_HITS=0
+        fi
+    fi
+    sleep "$INTERVAL"
+done

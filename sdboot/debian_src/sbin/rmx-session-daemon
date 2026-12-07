@@ -1,0 +1,360 @@
+#!/usr/bin/env python3
+"""Lightweight org.gnome.SessionManager + KEY_POWER long-press daemon for Phosh on RMX2111.
+
+- Implements org.gnome.SessionManager & org.gnome.SessionManager.Presence on Session D-Bus
+  so Phosh registers cleanly and Quick Settings Power Off / Restart buttons work natively.
+- Bridges Phosh's EndSessionDialog (ConfirmedShutdown / ConfirmedReboot / ConfirmedSuspend)
+  to elogind's org.freedesktop.login1.Manager on System D-Bus.
+- Monitors /dev/input/event* (mtk-kpd KEY_POWER=116) via GLib IO watch:
+  * Short press (<1.0s): untouched, handled natively by phoc (hardware DSI DPMS off/on).
+  * Long press (>=1.0s): ensures display is awake and opens Phosh's native EndSessionDialog.
+"""
+import glob
+import os
+import signal
+import struct
+import sys
+
+import dbus
+import dbus.mainloop.glib
+import dbus.service
+from gi.repository import GLib
+
+SM_BUS_NAME = "org.gnome.SessionManager"
+SM_OBJ_PATH = "/org/gnome/SessionManager"
+SM_IFACE = "org.gnome.SessionManager"
+PRESENCE_PATH = "/org/gnome/SessionManager/Presence"
+PRESENCE_IFACE = "org.gnome.SessionManager.Presence"
+PROPS_IFACE = "org.freedesktop.DBus.Properties"
+
+SHELL_BUS = "org.gnome.Shell"
+ESD_PATH = "/org/gnome/SessionManager/EndSessionDialog"
+ESD_IFACE = "org.gnome.SessionManager.EndSessionDialog"
+
+DISPLAY_CFG_BUS = "org.gnome.Mutter.DisplayConfig"
+DISPLAY_CFG_PATH = "/org/gnome/Mutter/DisplayConfig"
+DISPLAY_CFG_IFACE = "org.gnome.Mutter.DisplayConfig"
+
+LOGIN1_BUS = "org.freedesktop.login1"
+LOGIN1_PATH = "/org/freedesktop/login1"
+LOGIN1_MGR_IFACE = "org.freedesktop.login1.Manager"
+
+# struct input_event on 64-bit Linux: timeval (16 bytes) + type (H) + code (H) + value (i) = 24 bytes
+INPUT_EVENT_FMT = "llHHi"
+INPUT_EVENT_SIZE = struct.calcsize(INPUT_EVENT_FMT)
+EV_KEY = 1
+KEY_POWER = 116
+LONG_PRESS_MS = 1000
+
+
+def log(msg):
+    sys.stdout.write(f"[rmx-session] {msg}\n")
+    sys.stdout.flush()
+
+
+def find_power_key_evdev():
+    for name_path in sorted(glob.glob("/sys/class/input/event*/device/name")):
+        try:
+            with open(name_path, "r", encoding="utf-8") as f:
+                name = f.read().strip()
+            if name in ("mtk-kpd", "pmic_pwrkey", "gpio-keys"):
+                ev = name_path.split("/")[4]
+                dev = f"/dev/input/{ev}"
+                if os.path.exists(dev):
+                    return dev, name
+        except Exception:
+            pass
+    return "/dev/input/event1", "fallback"
+
+
+class PresenceService(dbus.service.Object):
+    def __init__(self, bus):
+        super().__init__(bus, PRESENCE_PATH)
+        self.status = dbus.UInt32(0)
+        self.status_text = dbus.String("")
+
+    @dbus.service.method(PROPS_IFACE, in_signature="ss", out_signature="v")
+    def Get(self, interface, prop):
+        if interface == PRESENCE_IFACE:
+            if prop == "status":
+                return self.status
+            if prop == "status-text":
+                return self.status_text
+        raise dbus.exceptions.DBusException(f"Unknown property {interface}.{prop}")
+
+    @dbus.service.method(PROPS_IFACE, in_signature="s", out_signature="a{sv}")
+    def GetAll(self, interface):
+        if interface == PRESENCE_IFACE:
+            return {"status": self.status, "status-text": self.status_text}
+        return {}
+
+    @dbus.service.method(PROPS_IFACE, in_signature="ssv", out_signature="")
+    def Set(self, interface, prop, value):
+        if interface == PRESENCE_IFACE and prop == "status":
+            self.status = dbus.UInt32(int(value))
+            self.StatusChanged(self.status)
+        elif interface == PRESENCE_IFACE and prop == "status-text":
+            self.status_text = dbus.String(str(value))
+            self.StatusTextChanged(self.status_text)
+
+    @dbus.service.signal(PRESENCE_IFACE, signature="u")
+    def StatusChanged(self, status):
+        pass
+
+    @dbus.service.signal(PRESENCE_IFACE, signature="s")
+    def StatusTextChanged(self, status_text):
+        pass
+
+
+class SessionManagerService(dbus.service.Object):
+    def __init__(self, session_bus, system_bus):
+        super().__init__(session_bus, SM_OBJ_PATH)
+        self.session_bus = session_bus
+        self.system_bus = system_bus
+        self._client_seq = 0
+        self._inhibit_seq = 0
+        self._inhibitors = {}
+        self._esd_connected = False
+        self._connect_esd_signals()
+
+    def _connect_esd_signals(self):
+        if self._esd_connected:
+            return
+        try:
+            self.session_bus.add_signal_receiver(
+                self._on_confirmed_shutdown,
+                dbus_interface=ESD_IFACE,
+                signal_name="ConfirmedShutdown",
+                path=ESD_PATH,
+            )
+            self.session_bus.add_signal_receiver(
+                self._on_confirmed_reboot,
+                dbus_interface=ESD_IFACE,
+                signal_name="ConfirmedReboot",
+                path=ESD_PATH,
+            )
+            self.session_bus.add_signal_receiver(
+                self._on_confirmed_suspend,
+                dbus_interface=ESD_IFACE,
+                signal_name="ConfirmedSuspend",
+                path=ESD_PATH,
+            )
+            self.session_bus.add_signal_receiver(
+                self._on_confirmed_logout,
+                dbus_interface=ESD_IFACE,
+                signal_name="ConfirmedLogout",
+                path=ESD_PATH,
+            )
+            self._esd_connected = True
+        except Exception as e:
+            log(f"failed to subscribe EndSessionDialog signals: {e}")
+
+    def _call_login1(self, method_name):
+        log(f"calling login1.Manager.{method_name}(False)")
+        try:
+            proxy = self.system_bus.get_object(LOGIN1_BUS, LOGIN1_PATH)
+            iface = dbus.Interface(proxy, LOGIN1_MGR_IFACE)
+            getattr(iface, method_name)(dbus.Boolean(False))
+        except Exception as e:
+            log(f"login1.Manager.{method_name} failed: {e}")
+
+    def _on_confirmed_shutdown(self):
+        log("EndSessionDialog -> ConfirmedShutdown")
+        self._call_login1("PowerOff")
+
+    def _on_confirmed_reboot(self):
+        log("EndSessionDialog -> ConfirmedReboot")
+        self._call_login1("Reboot")
+
+    def _on_confirmed_suspend(self):
+        log("EndSessionDialog -> ConfirmedSuspend")
+        self._call_login1("Suspend")
+
+    def _on_confirmed_logout(self):
+        log("EndSessionDialog -> ConfirmedLogout")
+        os.system("pkill -x phoc 2>/dev/null || true")
+
+    def wake_display(self):
+        try:
+            proxy = self.session_bus.get_object(DISPLAY_CFG_BUS, DISPLAY_CFG_PATH)
+            props = dbus.Interface(proxy, PROPS_IFACE)
+            props.Set(DISPLAY_CFG_IFACE, "PowerSaveMode", dbus.Int32(0))
+        except Exception as e:
+            log(f"wake_display note: {e}")
+
+    def open_end_session_dialog(self, dlg_type):
+        # dlg_type: 0=Logout, 1=Shutdown, 2=Reboot
+        try:
+            proxy = self.session_bus.get_object(SHELL_BUS, ESD_PATH)
+            esd = dbus.Interface(proxy, ESD_IFACE)
+            esd.Open(
+                dbus.UInt32(dlg_type),
+                dbus.UInt32(0),
+                dbus.UInt32(60),
+                dbus.Array([], signature="o"),
+            )
+            log(f"opened Phosh EndSessionDialog type={dlg_type}")
+        except Exception as e:
+            log(f"EndSessionDialog.Open({dlg_type}) failed: {e}")
+
+    @dbus.service.method(PROPS_IFACE, in_signature="ss", out_signature="v")
+    def Get(self, interface, prop):
+        if interface == SM_IFACE:
+            if prop == "SessionName":
+                return dbus.String("phosh")
+            if prop == "SessionIsActive":
+                return dbus.Boolean(True)
+            if prop == "InhibitedActions":
+                mask = 0
+                for flags in self._inhibitors.values():
+                    mask |= flags
+                return dbus.UInt32(mask)
+        raise dbus.exceptions.DBusException(f"Unknown property {interface}.{prop}")
+
+    @dbus.service.method(PROPS_IFACE, in_signature="s", out_signature="a{sv}")
+    def GetAll(self, interface):
+        if interface == SM_IFACE:
+            mask = 0
+            for flags in self._inhibitors.values():
+                mask |= flags
+            return {
+                "SessionName": dbus.String("phosh"),
+                "SessionIsActive": dbus.Boolean(True),
+                "InhibitedActions": dbus.UInt32(mask),
+            }
+        return {}
+
+    @dbus.service.method(SM_IFACE, in_signature="ss", out_signature="o")
+    def RegisterClient(self, app_id, client_startup_id):
+        self._client_seq += 1
+        path = dbus.ObjectPath(f"/org/gnome/SessionManager/Client{self._client_seq}")
+        log(f"RegisterClient app_id={app_id!r} -> {path}")
+        return path
+
+    @dbus.service.method(SM_IFACE, in_signature="o", out_signature="")
+    def UnregisterClient(self, client_id):
+        log(f"UnregisterClient {client_id}")
+
+    @dbus.service.method(SM_IFACE, in_signature="susu", out_signature="u")
+    def Inhibit(self, app_id, toplevel_xid, reason, flags):
+        self._inhibit_seq += 1
+        self._inhibitors[self._inhibit_seq] = int(flags)
+        return dbus.UInt32(self._inhibit_seq)
+
+    @dbus.service.method(SM_IFACE, in_signature="u", out_signature="")
+    def Uninhibit(self, cookie):
+        self._inhibitors.pop(int(cookie), None)
+
+    @dbus.service.method(SM_IFACE, in_signature="u", out_signature="b")
+    def IsInhibited(self, flags):
+        mask = 0
+        for f in self._inhibitors.values():
+            mask |= f
+        return dbus.Boolean((mask & int(flags)) != 0)
+
+    @dbus.service.method(SM_IFACE, in_signature="", out_signature="b")
+    def CanShutdown(self):
+        return dbus.Boolean(True)
+
+    @dbus.service.method(SM_IFACE, in_signature="", out_signature="b")
+    def IsSessionRunning(self):
+        return dbus.Boolean(True)
+
+    @dbus.service.method(SM_IFACE, in_signature="", out_signature="")
+    def Shutdown(self):
+        log("Shutdown() requested")
+        self.open_end_session_dialog(1)
+
+    @dbus.service.method(SM_IFACE, in_signature="", out_signature="")
+    def Reboot(self):
+        log("Reboot() requested")
+        self.open_end_session_dialog(2)
+
+    @dbus.service.method(SM_IFACE, in_signature="u", out_signature="")
+    def Logout(self, mode):
+        log(f"Logout({mode}) requested")
+        self.open_end_session_dialog(0)
+
+    @dbus.service.signal(SM_IFACE, signature="")
+    def SessionRunning(self):
+        pass
+
+
+class PowerKeyWatcher:
+    def __init__(self, sm: SessionManagerService):
+        self.sm = sm
+        self.fd = None
+        self.timer_id = None
+        self.long_fired = False
+        dev, name = find_power_key_evdev()
+        try:
+            self.fd = os.open(dev, os.O_RDONLY | os.O_NONBLOCK)
+            GLib.io_add_watch(self.fd, GLib.IO_IN, self._on_readable)
+            log(f"watching KEY_POWER on {dev} ({name}), long-press={LONG_PRESS_MS}ms")
+        except Exception as e:
+            log(f"cannot open {dev} for KEY_POWER watch: {e}")
+
+    def _on_long_press(self):
+        self.timer_id = None
+        self.long_fired = True
+        log("KEY_POWER long press detected -> waking display & opening Shutdown dialog")
+        self.sm.wake_display()
+        self.sm.open_end_session_dialog(1)
+        return False
+
+    def _on_readable(self, fd, condition):
+        try:
+            data = os.read(fd, INPUT_EVENT_SIZE * 16)
+        except BlockingIOError:
+            return True
+        except Exception as e:
+            log(f"evdev read error: {e}")
+            return False
+
+        for off in range(0, len(data) - INPUT_EVENT_SIZE + 1, INPUT_EVENT_SIZE):
+            _, _, ev_type, ev_code, ev_val = struct.unpack_from(INPUT_EVENT_FMT, data, off)
+            if ev_type == EV_KEY and ev_code == KEY_POWER:
+                if ev_val == 1:  # key down
+                    self.long_fired = False
+                    if self.timer_id is not None:
+                        GLib.source_remove(self.timer_id)
+                    self.timer_id = GLib.timeout_add(LONG_PRESS_MS, self._on_long_press)
+                    log("KEY_POWER down")
+                elif ev_val == 0:  # key up
+                    if self.timer_id is not None:
+                        GLib.source_remove(self.timer_id)
+                        self.timer_id = None
+                    if self.long_fired:
+                        log("KEY_POWER up (after long press)")
+                        # Re-assert display awake in case compositor toggled on release
+                        GLib.timeout_add(150, self._reassert_awake)
+                    else:
+                        log("KEY_POWER short press")
+        return True
+
+    def _reassert_awake(self):
+        self.sm.wake_display()
+        return False
+
+
+def main():
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    session_bus = dbus.SessionBus()
+    system_bus = dbus.SystemBus()
+    bus_name = dbus.service.BusName(
+        SM_BUS_NAME, session_bus, allow_replacement=True, replace_existing=True
+    )
+    sm = SessionManagerService(session_bus, system_bus)
+    presence = PresenceService(session_bus)
+    watcher = PowerKeyWatcher(sm)
+    log(f"serving {SM_BUS_NAME}")
+
+    loop = GLib.MainLoop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, loop.quit)
+    loop.run()
+    del watcher, presence, sm, bus_name
+
+
+if __name__ == "__main__":
+    main()
