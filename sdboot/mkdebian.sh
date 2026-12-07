@@ -165,9 +165,15 @@ overlay() {
         mkdir -p "$RFS/etc/elogind/logind.conf.d"
         install -m 0644 "$DSRC/etc/elogind/logind.conf.d/10-rmx2111.conf" "$RFS/etc/elogind/logind.conf.d/10-rmx2111.conf"
     fi
-    if [[ -f "$DSRC/etc/polkit-1/rules.d/50-rmx-power.rules" ]]; then
-        mkdir -p "$RFS/etc/polkit-1/rules.d"
-        install -m 0644 "$DSRC/etc/polkit-1/rules.d/50-rmx-power.rules" "$RFS/etc/polkit-1/rules.d/50-rmx-power.rules"
+    for rule in 50-rmx-power.rules 50-rmx-network.rules; do
+        if [[ -f "$DSRC/etc/polkit-1/rules.d/$rule" ]]; then
+            mkdir -p "$RFS/etc/polkit-1/rules.d"
+            install -m 0644 "$DSRC/etc/polkit-1/rules.d/$rule" "$RFS/etc/polkit-1/rules.d/$rule"
+        fi
+    done
+    if [[ -f "$DSRC/etc/NetworkManager/conf.d/10-rmx2111.conf" ]]; then
+        mkdir -p "$RFS/etc/NetworkManager/conf.d"
+        install -m 0644 "$DSRC/etc/NetworkManager/conf.d/10-rmx2111.conf" "$RFS/etc/NetworkManager/conf.d/10-rmx2111.conf"
     fi
     [[ -f "$REPO/gfx/x11-kms-bridge.c" ]] && install -m 0644 "$REPO/gfx/x11-kms-bridge.c" "$RFS/opt/kms/x11-kms-bridge.c"
 
