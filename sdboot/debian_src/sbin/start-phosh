@@ -91,6 +91,12 @@ if [ -x /usr/libexec/upowerd ] && ! pidof upowerd >/dev/null 2>&1; then
     sleep 0.3
 fi
 
+# Start SensorProxy daemon (net.hadess.SensorProxy via MTK /dev/hf_manager) for auto-rotation
+if [ -x /sbin/rmx-sensor-proxy ] && [ -c /dev/hf_manager ] && ! pgrep -f '/sbin/rmx-sensor-proxy' >/dev/null 2>&1; then
+    /sbin/rmx-sensor-proxy >/tmp/rmx-sensor-proxy.log 2>&1 &
+    sleep 0.2
+fi
+
 # Start low-battery safety guard (<=3% Discharging -> sync + poweroff)
 if [ -x /sbin/rmx-lowbatt-guard ]; then
     /sbin/rmx-lowbatt-guard >/dev/null 2>&1 &

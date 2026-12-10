@@ -143,6 +143,11 @@ if [ -x /sbin/rmx-haptics-bridge ] && [ -c /dev/uinput ] && [ -d /sys/class/leds
     echo "[debian-init] rmx-haptics-bridge started"
 fi
 
+if [ -x /sbin/rmx-sensor-proxy ] && [ -c /dev/hf_manager ]; then
+    /sbin/rmx-sensor-proxy >/tmp/rmx-sensor-proxy.log 2>&1 &
+    echo "[debian-init] rmx-sensor-proxy started"
+fi
+
 if [ -c /dev/flashlight ]; then
     chgrp video /dev/flashlight 2>/dev/null || true
     chmod 0660 /dev/flashlight 2>/dev/null || true

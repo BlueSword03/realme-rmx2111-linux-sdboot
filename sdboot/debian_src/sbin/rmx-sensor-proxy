@@ -1,0 +1,426 @@
+#!/usr/bin/env python3
+"""Lightweight net.hadess.SensorProxy daemon bridging MTK /dev/hf_manager to Phosh.
+
+RMX2111 (MT6853, kernel 4.14.186) runs MTK Sensor Architecture 2.0 (mtk_nanohub
+over SCP) exposed via /dev/hf_manager rather than Linux IIO accelerometer/ALS
+devices, so stock iio-sensor-proxy cannot see the sensors.
+
+This daemon runs on the System D-Bus as net.hadess.SensorProxy and:
+- Probes registered sensors via HF_MANAGER_REQUEST_REGISTER_STATUS ioctl.
+- Dynamically enables/disables SENSOR_TYPE_ACCELEROMETER (type 1, lsm6dsm)
+  and SENSOR_TYPE_LIGHT (type 5, stk33502) only while claimed by D-Bus clients,
+  automatically releasing claims if a client disconnects.
+- Converts 3-axis accelerometer readings into standard iio-sensor-proxy
+  orientation states ("normal", "bottom-up", "left-up", "right-up") with
+  low-pass filtering, flat-table tilt guard, angular hysteresis, and debounce.
+"""
+import fcntl
+import math
+import os
+import signal
+import struct
+import sys
+
+import dbus
+import dbus.mainloop.glib
+import dbus.service
+from gi.repository import GLib
+
+SENSOR_BUS = "net.hadess.SensorProxy"
+SENSOR_PATH = "/net/hadess/SensorProxy"
+SENSOR_IFACE = "net.hadess.SensorProxy"
+PROPS_IFACE = "org.freedesktop.DBus.Properties"
+DBUS_IFACE = "org.freedesktop.DBus"
+
+HF_DEV = "/dev/hf_manager"
+
+# From drivers/misc/mediatek/sensor/2.0/core/hf_sensor_type.h
+SENSOR_TYPE_ACCELEROMETER = 1
+SENSOR_TYPE_LIGHT = 5
+
+# From drivers/misc/mediatek/sensor/2.0/core/hf_sensor_io.h
+HF_MANAGER_SENSOR_DISABLE = 0
+HF_MANAGER_SENSOR_ENABLE = 1
+DATA_ACTION = 0
+
+# struct hf_manager_cmd: 4 bytes header + 48 bytes data = 52 bytes
+HF_CMD_SIZE = 52
+# struct hf_manager_event: int64 ts + 4 bytes header + int32 word[16] = 76 bytes
+HF_EVENT_FMT = "<qBBBB16i"
+HF_EVENT_SIZE = struct.calcsize(HF_EVENT_FMT)
+assert HF_EVENT_SIZE == 76
+
+# struct ioctl_packet: uint8 sensor_type, uint8 pad[3], int8 byte[64] = 68 bytes
+# _IOWR('a', 1, struct ioctl_packet) -> dir=3, size=68, type='a'(0x61), nr=1
+IOCTL_PACKET_SIZE = 68
+HF_MANAGER_REQUEST_REGISTER_STATUS = (3 << 30) | (IOCTL_PACKET_SIZE << 16) | (ord("a") << 8) | 1
+HF_MANAGER_REQUEST_SENSOR_INFO = (3 << 30) | (IOCTL_PACKET_SIZE << 16) | (ord("a") << 8) | 6
+
+ACCEL_DELAY_NS = 150_000_000  # ~6.7 Hz (responsive yet very low power)
+LIGHT_DELAY_NS = 500_000_000  # 2 Hz
+
+# Orientation calculation parameters
+EMA_ALPHA = 0.35
+FLAT_TILT_MAX_DEG = 65.0  # >65 deg from vertical (~25 deg from flat) -> hold orientation
+HYST_HALF_WIDTH_DEG = 30.0  # 30 deg dead-zone around 45 deg diagonals
+STABLE_SAMPLES_REQUIRED = 2
+
+# Optional axis sign override via env for quick calibration if ever needed:
+# RMX_ACCEL_SWAP_LR=1 swaps left-up and right-up.
+SWAP_LR = os.environ.get("RMX_ACCEL_SWAP_LR", "0") == "1"
+
+
+def log(msg):
+    sys.stdout.write(f"[rmx-sensor-proxy] {msg}\n")
+    sys.stdout.flush()
+
+
+class HfManagerClient:
+    def __init__(self, dev_path=HF_DEV):
+        self.dev_path = dev_path
+        self.fd = os.open(dev_path, os.O_RDWR | os.O_NONBLOCK)
+        self.accel_gain = 1000.0
+        self.light_gain = 1.0
+        self.has_accel = self._is_registered(SENSOR_TYPE_ACCELEROMETER)
+        self.has_light = self._is_registered(SENSOR_TYPE_LIGHT)
+        if self.has_accel:
+            g, name, vendor = self._get_info(SENSOR_TYPE_ACCELEROMETER)
+            if g > 0:
+                self.accel_gain = float(g)
+            log(f"accelerometer registered: {name} ({vendor}), gain={self.accel_gain}")
+        if self.has_light:
+            g, name, vendor = self._get_info(SENSOR_TYPE_LIGHT)
+            if g > 0:
+                self.light_gain = float(g)
+            log(f"light sensor registered: {name} ({vendor}), gain={self.light_gain}")
+
+    def _is_registered(self, sensor_type):
+        buf = bytearray(IOCTL_PACKET_SIZE)
+        buf[0] = sensor_type
+        try:
+            fcntl.ioctl(self.fd, HF_MANAGER_REQUEST_REGISTER_STATUS, buf, True)
+            return buf[4] != 0
+        except OSError as e:
+            log(f"register status ioctl failed for type {sensor_type}: {e}")
+            return False
+
+    def _get_info(self, sensor_type):
+        buf = bytearray(IOCTL_PACKET_SIZE)
+        buf[0] = sensor_type
+        try:
+            fcntl.ioctl(self.fd, HF_MANAGER_REQUEST_SENSOR_INFO, buf, True)
+            # struct sensor_info inside packet.byte[0..39]: u8 type, u8 pad[3], u32 gain, char name[16], char vendor[16]
+            _st, gain, raw_name, raw_vendor = struct.unpack_from("<B3xI16s16s", buf, 4)
+            name = raw_name.split(b"\x00", 1)[0].decode("ascii", errors="replace")
+            vendor = raw_vendor.split(b"\x00", 1)[0].decode("ascii", errors="replace")
+            return gain, name, vendor
+        except OSError as e:
+            log(f"sensor info ioctl failed for type {sensor_type}: {e}")
+            return 0, "unknown", "unknown"
+
+    def set_enabled(self, sensor_type, enable, delay_ns=ACCEL_DELAY_NS):
+        if enable:
+            batch = struct.pack("<qq", delay_ns, 0)
+            payload = batch + b"\x00" * (48 - len(batch))
+            cmd = struct.pack("<BBBB", sensor_type, HF_MANAGER_SENSOR_ENABLE, len(batch), 0) + payload
+        else:
+            cmd = struct.pack("<BBBB", sensor_type, HF_MANAGER_SENSOR_DISABLE, 0, 0) + b"\x00" * 48
+        assert len(cmd) == HF_CMD_SIZE
+        os.write(self.fd, cmd)
+
+    def read_events(self):
+        events = []
+        try:
+            raw = os.read(self.fd, HF_EVENT_SIZE * 32)
+        except BlockingIOError:
+            return events
+        for off in range(0, len(raw) - HF_EVENT_SIZE + 1, HF_EVENT_SIZE):
+            unpacked = struct.unpack_from(HF_EVENT_FMT, raw, off)
+            ts = unpacked[0]
+            stype = unpacked[1]
+            acc = unpacked[2]
+            action = unpacked[3]
+            words = unpacked[5:]
+            events.append((ts, stype, acc, action, words))
+        return events
+
+    def close(self):
+        if self.fd is not None:
+            for st in (SENSOR_TYPE_ACCELEROMETER, SENSOR_TYPE_LIGHT):
+                try:
+                    self.set_enabled(st, False)
+                except OSError:
+                    pass
+            os.close(self.fd)
+            self.fd = None
+
+
+class SensorProxyService(dbus.service.Object):
+    def __init__(self, system_bus, hf: HfManagerClient):
+        super().__init__(system_bus, SENSOR_PATH)
+        self.bus = system_bus
+        self.hf = hf
+
+        self._accel_claimers = set()
+        self._light_claimers = set()
+
+        self._orientation = "undefined"
+        self._light_level = 0.0
+
+        # EMA filtered acceleration in m/s^2
+        self._ema_init = False
+        self._ax = 0.0
+        self._ay = 0.0
+        self._az = 0.0
+
+        self._candidate_orient = None
+        self._candidate_count = 0
+
+        self.bus.add_signal_receiver(
+            self._on_name_owner_changed,
+            dbus_interface=DBUS_IFACE,
+            signal_name="NameOwnerChanged",
+            arg2="",
+        )
+        GLib.io_add_watch(self.hf.fd, GLib.IO_IN, self._on_hf_readable)
+
+    def _on_name_owner_changed(self, name, old_owner, new_owner):
+        if new_owner != "":
+            return
+        if name in self._accel_claimers:
+            log(f"client {name} vanished -> releasing accelerometer")
+            self._release_accel(name)
+        if name in self._light_claimers:
+            log(f"client {name} vanished -> releasing light")
+            self._release_light(name)
+
+    def _update_accel_state(self):
+        want = len(self._accel_claimers) > 0
+        if not self.hf.has_accel:
+            return
+        try:
+            self.hf.set_enabled(SENSOR_TYPE_ACCELEROMETER, want, ACCEL_DELAY_NS)
+            log(f"accelerometer {'ENABLED' if want else 'DISABLED'} (claimers={len(self._accel_claimers)})")
+            if not want:
+                self._ema_init = False
+                self._candidate_orient = None
+                self._candidate_count = 0
+        except OSError as e:
+            log(f"failed to toggle accelerometer ({want}): {e}")
+
+    def _update_light_state(self):
+        want = len(self._light_claimers) > 0
+        if not self.hf.has_light:
+            return
+        try:
+            self.hf.set_enabled(SENSOR_TYPE_LIGHT, want, LIGHT_DELAY_NS)
+            log(f"light sensor {'ENABLED' if want else 'DISABLED'} (claimers={len(self._light_claimers)})")
+        except OSError as e:
+            log(f"failed to toggle light sensor ({want}): {e}")
+
+    def _release_accel(self, sender):
+        if sender in self._accel_claimers:
+            self._accel_claimers.remove(sender)
+            if len(self._accel_claimers) == 0:
+                self._update_accel_state()
+
+    def _release_light(self, sender):
+        if sender in self._light_claimers:
+            self._light_claimers.remove(sender)
+            if len(self._light_claimers) == 0:
+                self._update_light_state()
+
+    def _classify_orientation(self, ax, ay, az):
+        mag_xyz = math.sqrt(ax * ax + ay * ay + az * az)
+        if mag_xyz < 5.0 or mag_xyz > 15.0:
+            return None
+
+        mag_xy = math.hypot(ax, ay)
+        tilt_from_vertical = math.degrees(math.atan2(abs(az), mag_xy))
+        if tilt_from_vertical > FLAT_TILT_MAX_DEG:
+            # Phone is nearly flat on a surface: keep current orientation,
+            # or default to "normal" if not yet initialized.
+            if self._orientation == "undefined":
+                return "normal"
+            return None
+
+        # Android / MTK proper acceleration axes:
+        #   upright portrait:        ay > 0, ax ~ 0 -> angle ~   0 deg -> "normal"
+        #   upside-down portrait:    ay < 0, ax ~ 0 -> angle ~ 180 deg -> "bottom-up"
+        #   90 deg CCW (right up):   ax > 0, ay ~ 0 -> angle ~ +90 deg -> "right-up"
+        #   90 deg CW  (left up):    ax < 0, ay ~ 0 -> angle ~ -90 deg -> "left-up"
+        angle = math.degrees(math.atan2(ax, ay))
+        right_str = "left-up" if SWAP_LR else "right-up"
+        left_str = "right-up" if SWAP_LR else "left-up"
+
+        hw = HYST_HALF_WIDTH_DEG
+        if abs(angle) <= hw:
+            return "normal"
+        if abs(angle) >= 180.0 - hw:
+            return "bottom-up"
+        if (90.0 - hw) <= angle <= (90.0 + hw):
+            return right_str
+        if (-90.0 - hw) <= angle <= (-90.0 + hw):
+            return left_str
+        return None
+
+    def _handle_accel(self, words):
+        gx = words[0] / self.hf.accel_gain
+        gy = words[1] / self.hf.accel_gain
+        gz = words[2] / self.hf.accel_gain
+
+        if not self._ema_init:
+            self._ax, self._ay, self._az = gx, gy, gz
+            self._ema_init = True
+        else:
+            a = EMA_ALPHA
+            self._ax = a * gx + (1.0 - a) * self._ax
+            self._ay = a * gy + (1.0 - a) * self._ay
+            self._az = a * gz + (1.0 - a) * self._az
+
+        orient = self._classify_orientation(self._ax, self._ay, self._az)
+        if orient is None:
+            return
+        if orient == self._orientation:
+            self._candidate_orient = None
+            self._candidate_count = 0
+            return
+
+        if orient == self._candidate_orient:
+            self._candidate_count += 1
+        else:
+            self._candidate_orient = orient
+            self._candidate_count = 1
+
+        # Emit immediately on initial "undefined" -> valid transition; debounce later switches
+        needed = 1 if self._orientation == "undefined" else STABLE_SAMPLES_REQUIRED
+        if self._candidate_count >= needed:
+            self._orientation = orient
+            self._candidate_orient = None
+            self._candidate_count = 0
+            log(
+                f"orientation -> {self._orientation} "
+                f"(ax={self._ax:.2f}, ay={self._ay:.2f}, az={self._az:.2f})"
+            )
+            self.PropertiesChanged(
+                SENSOR_IFACE,
+                {"AccelerometerOrientation": dbus.String(self._orientation)},
+                [],
+            )
+
+    def _handle_light(self, words):
+        lux = float(words[0]) / self.hf.light_gain
+        if abs(lux - self._light_level) >= 1.0 or (lux == 0.0 and self._light_level != 0.0):
+            self._light_level = lux
+            self.PropertiesChanged(
+                SENSOR_IFACE,
+                {"LightLevel": dbus.Double(self._light_level)},
+                [],
+            )
+
+    def _on_hf_readable(self, _fd, _cond):
+        try:
+            events = self.hf.read_events()
+        except OSError as e:
+            log(f"hf_manager read error: {e}")
+            return True
+        for _ts, stype, _acc, action, words in events:
+            if action != DATA_ACTION:
+                continue
+            if stype == SENSOR_TYPE_ACCELEROMETER and self._accel_claimers:
+                self._handle_accel(words)
+            elif stype == SENSOR_TYPE_LIGHT and self._light_claimers:
+                self._handle_light(words)
+        return True
+
+    def _all_props(self):
+        return {
+            "HasAccelerometer": dbus.Boolean(self.hf.has_accel),
+            "AccelerometerOrientation": dbus.String(self._orientation),
+            "HasAmbientLight": dbus.Boolean(self.hf.has_light),
+            "LightLevelUnit": dbus.String("lux"),
+            "LightLevel": dbus.Double(self._light_level),
+            "HasProximity": dbus.Boolean(False),
+            "ProximityNear": dbus.Boolean(False),
+        }
+
+    @dbus.service.method(SENSOR_IFACE, in_signature="", out_signature="", sender_keyword="sender")
+    def ClaimAccelerometer(self, sender=None):
+        was_empty = len(self._accel_claimers) == 0
+        self._accel_claimers.add(sender)
+        log(f"ClaimAccelerometer by {sender} (total={len(self._accel_claimers)})")
+        if was_empty:
+            self._update_accel_state()
+
+    @dbus.service.method(SENSOR_IFACE, in_signature="", out_signature="", sender_keyword="sender")
+    def ReleaseAccelerometer(self, sender=None):
+        log(f"ReleaseAccelerometer by {sender}")
+        self._release_accel(sender)
+
+    @dbus.service.method(SENSOR_IFACE, in_signature="", out_signature="", sender_keyword="sender")
+    def ClaimLight(self, sender=None):
+        was_empty = len(self._light_claimers) == 0
+        self._light_claimers.add(sender)
+        log(f"ClaimLight by {sender} (total={len(self._light_claimers)})")
+        if was_empty:
+            self._update_light_state()
+
+    @dbus.service.method(SENSOR_IFACE, in_signature="", out_signature="", sender_keyword="sender")
+    def ReleaseLight(self, sender=None):
+        log(f"ReleaseLight by {sender}")
+        self._release_light(sender)
+
+    @dbus.service.method(SENSOR_IFACE, in_signature="", out_signature="", sender_keyword="sender")
+    def ClaimProximity(self, sender=None):
+        log(f"ClaimProximity ignored (HasProximity=False) from {sender}")
+
+    @dbus.service.method(SENSOR_IFACE, in_signature="", out_signature="", sender_keyword="sender")
+    def ReleaseProximity(self, sender=None):
+        pass
+
+    @dbus.service.method(PROPS_IFACE, in_signature="ss", out_signature="v")
+    def Get(self, interface, prop):
+        if interface == SENSOR_IFACE:
+            props = self._all_props()
+            if prop in props:
+                return props[prop]
+        raise dbus.exceptions.DBusException(f"Unknown property {interface}.{prop}")
+
+    @dbus.service.method(PROPS_IFACE, in_signature="s", out_signature="a{sv}")
+    def GetAll(self, interface):
+        if interface == SENSOR_IFACE:
+            return self._all_props()
+        return {}
+
+    @dbus.service.signal(PROPS_IFACE, signature="sa{sv}as")
+    def PropertiesChanged(self, interface, changed, invalidated):
+        pass
+
+
+def main():
+    if not os.path.exists(HF_DEV):
+        log(f"{HF_DEV} not found, exiting")
+        sys.exit(1)
+
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    system_bus = dbus.SystemBus()
+    hf = HfManagerClient(HF_DEV)
+
+    bus_name = dbus.service.BusName(
+        SENSOR_BUS, system_bus, allow_replacement=True, replace_existing=True
+    )
+    svc = SensorProxyService(system_bus, hf)
+    log(f"serving {SENSOR_BUS} at {SENSOR_PATH}")
+
+    loop = GLib.MainLoop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, loop.quit)
+    try:
+        loop.run()
+    finally:
+        hf.close()
+        del svc, bus_name
+
+
+if __name__ == "__main__":
+    main()

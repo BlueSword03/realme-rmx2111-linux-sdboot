@@ -145,7 +145,7 @@ overlay() {
     # Debian 专属 /init、firstboot 与 XFCE 桌面启停脚本
     install -m 0755 "$DSRC/init" "$RFS/init"
     install -m 0755 "$DSRC/sbin/debian-firstboot" "$RFS/sbin/debian-firstboot"
-    for f in start-xfce stop-xfce display-mode start-xorg start-wayland start-phosh fix-touch-abs rmx-brightness-daemon rmx-lowbatt-guard rmx-session-daemon rmx-bt-bridge rmx-rfkill-daemon rmx-jack-daemon rmx-haptics-bridge rmx-torch reboot poweroff; do
+    for f in start-xfce stop-xfce display-mode start-xorg start-wayland start-phosh fix-touch-abs rmx-brightness-daemon rmx-lowbatt-guard rmx-session-daemon rmx-bt-bridge rmx-rfkill-daemon rmx-jack-daemon rmx-haptics-bridge rmx-sensor-proxy rmx-torch reboot poweroff; do
         [[ -f "$DSRC/sbin/$f" ]] && install -m 0755 "$DSRC/sbin/$f" "$RFS/sbin/$f"
     done
     if [[ -x "$RFS/sbin/start-phosh" ]]; then
@@ -175,10 +175,12 @@ overlay() {
         mkdir -p "$RFS/etc/NetworkManager/conf.d"
         install -m 0644 "$DSRC/etc/NetworkManager/conf.d/10-rmx2111.conf" "$RFS/etc/NetworkManager/conf.d/10-rmx2111.conf"
     fi
-    if [[ -f "$DSRC/etc/dbus-1/system.d/99-rmx-bluetooth.conf" ]]; then
-        mkdir -p "$RFS/etc/dbus-1/system.d"
-        install -m 0644 "$DSRC/etc/dbus-1/system.d/99-rmx-bluetooth.conf" "$RFS/etc/dbus-1/system.d/99-rmx-bluetooth.conf"
-    fi
+    for dbus_cfg in 99-rmx-bluetooth.conf net.hadess.SensorProxy.conf; do
+        if [[ -f "$DSRC/etc/dbus-1/system.d/$dbus_cfg" ]]; then
+            mkdir -p "$RFS/etc/dbus-1/system.d"
+            install -m 0644 "$DSRC/etc/dbus-1/system.d/$dbus_cfg" "$RFS/etc/dbus-1/system.d/$dbus_cfg"
+        fi
+    done
     if [[ -f "$DSRC/etc/bluetooth/main.conf" ]]; then
         mkdir -p "$RFS/etc/bluetooth"
         install -m 0644 "$DSRC/etc/bluetooth/main.conf" "$RFS/etc/bluetooth/main.conf"
