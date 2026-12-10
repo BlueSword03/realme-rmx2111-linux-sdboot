@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""Lightweight org.gnome.SettingsDaemon.Rfkill daemon for Phosh on RMX2111.
+
+Kernel 4.14 on RMX2111 is built without CONFIG_RFKILL (/dev/rfkill absent),
+so stock gsd-rfkill cannot report Bluetooth/Airplane state, causing Phosh and
+GNOME Settings to disable the Bluetooth toggle and show "Plug in a dongle".
+
+This daemon exposes org.gnome.SettingsDaemon.Rfkill on the Session D-Bus and
+bridges it directly to BlueZ (org.bluez.Adapter1.Powered) and NetworkManager
+(org.freedesktop.NetworkManager.WirelessEnabled) on the System D-Bus.
+"""
+import signal
+import sys
+
+import dbus
+import dbus.mainloop.glib
+import dbus.service
+from gi.repository import GLib
+
+RFKILL_BUS = "org.gnome.SettingsDaemon.Rfkill"
+RFKILL_PATH = "/org/gnome/SettingsDaemon/Rfkill"
+RFKILL_IFACE = "org.gnome.SettingsDaemon.Rfkill"
+PROPS_IFACE = "org.freedesktop.DBus.Properties"
+
+BLUEZ_BUS = "org.bluez"
+BLUEZ_OBJMGR = "org.freedesktop.DBus.ObjectManager"
+BLUEZ_ADAPTER_IFACE = "org.bluez.Adapter1"
+
+NM_BUS = "org.freedesktop.NetworkManager"
+NM_PATH = "/org/freedesktop/NetworkManager"
+NM_IFACE = "org.freedesktop.NetworkManager"
+
+
+def log(msg):
+    sys.stdout.write(f"[rmx-rfkill] {msg}\n")
+    sys.stdout.flush()
+
+
+class RfkillService(dbus.service.Object):
+    def __init__(self, session_bus, system_bus):
+        super().__init__(session_bus, RFKILL_PATH)
+        self.session_bus = session_bus
+        self.system_bus = system_bus
+        self._airplane = False
+        self._bt_has = False
+        self._bt_airplane = False
+        self._adapter_path = None
+        self._refresh_bluez()
+        self._subscribe_signals()
+
+    def _find_adapter(self):
+        try:
+            proxy = self.system_bus.get_object(BLUEZ_BUS, "/")
+            mgr = dbus.Interface(proxy, BLUEZ_OBJMGR)
+            objs = mgr.GetManagedObjects()
+            for path, ifaces in sorted(objs.items()):
+                if BLUEZ_ADAPTER_IFACE in ifaces:
+                    props = ifaces[BLUEZ_ADAPTER_IFACE]
+                    return str(path), bool(props.get("Powered", False))
+        except Exception as e:
+            log(f"bluez query note: {e}")
+        return None, False
+
+    def _refresh_bluez(self):
+        path, powered = self._find_adapter()
+        old_has = self._bt_has
+        old_bt_ap = self._bt_airplane
+        self._adapter_path = path
+        self._bt_has = path is not None
+        self._bt_airplane = (not powered) if self._bt_has else True
+        changed = {}
+        if self._bt_has != old_has:
+            changed["BluetoothHasAirplaneMode"] = dbus.Boolean(self._bt_has)
+        if self._bt_airplane != old_bt_ap:
+            changed["BluetoothAirplaneMode"] = dbus.Boolean(self._bt_airplane)
+        if changed:
+            self.PropertiesChanged(RFKILL_IFACE, changed, [])
+            log(f"adapter={self._adapter_path} bt_has={self._bt_has} bt_airplane={self._bt_airplane}")
+
+    def _subscribe_signals(self):
+        try:
+            self.system_bus.add_signal_receiver(
+                self._on_bluez_props,
+                dbus_interface=PROPS_IFACE,
+                signal_name="PropertiesChanged",
+                bus_name=BLUEZ_BUS,
+                path_keyword="path",
+            )
+            self.system_bus.add_signal_receiver(
+                self._on_bluez_obj_changed,
+                dbus_interface=BLUEZ_OBJMGR,
+                signal_name="InterfacesAdded",
+                bus_name=BLUEZ_BUS,
+            )
+            self.system_bus.add_signal_receiver(
+                self._on_bluez_obj_changed,
+                dbus_interface=BLUEZ_OBJMGR,
+                signal_name="InterfacesRemoved",
+                bus_name=BLUEZ_BUS,
+            )
+        except Exception as e:
+            log(f"signal subscribe warning: {e}")
+
+    def _on_bluez_props(self, iface, changed, _invalidated, path=None):
+        if iface == BLUEZ_ADAPTER_IFACE and "Powered" in changed:
+            powered = bool(changed["Powered"])
+            self._adapter_path = str(path) if path else self._adapter_path
+            old_has = self._bt_has
+            old_bt_ap = self._bt_airplane
+            self._bt_has = True
+            self._bt_airplane = not powered
+            out = {}
+            if self._bt_has != old_has:
+                out["BluetoothHasAirplaneMode"] = dbus.Boolean(True)
+            if self._bt_airplane != old_bt_ap:
+                out["BluetoothAirplaneMode"] = dbus.Boolean(self._bt_airplane)
+            if out:
+                self.PropertiesChanged(RFKILL_IFACE, out, [])
+            log(f"bluez Powered -> {powered} (BluetoothAirplaneMode={self._bt_airplane})")
+
+    def _on_bluez_obj_changed(self, *_args):
+        self._refresh_bluez()
+
+    def _set_bt_powered(self, powered):
+        if not self._adapter_path:
+            self._refresh_bluez()
+        if not self._adapter_path:
+            log("no BlueZ adapter found to toggle")
+            return False
+        try:
+            proxy = self.system_bus.get_object(BLUEZ_BUS, self._adapter_path)
+            props = dbus.Interface(proxy, PROPS_IFACE)
+            props.Set(BLUEZ_ADAPTER_IFACE, "Powered", dbus.Boolean(bool(powered)))
+            self._bt_airplane = not bool(powered)
+            self.PropertiesChanged(
+                RFKILL_IFACE,
+                {"BluetoothAirplaneMode": dbus.Boolean(self._bt_airplane)},
+                [],
+            )
+            log(f"set {self._adapter_path} Powered={bool(powered)}")
+            return True
+        except Exception as e:
+            log(f"failed setting BlueZ Powered={powered}: {e}")
+            return False
+
+    def _set_wifi_enabled(self, enabled):
+        try:
+            proxy = self.system_bus.get_object(NM_BUS, NM_PATH)
+            props = dbus.Interface(proxy, PROPS_IFACE)
+            props.Set(NM_IFACE, "WirelessEnabled", dbus.Boolean(bool(enabled)))
+            log(f"set NetworkManager WirelessEnabled={bool(enabled)}")
+        except Exception as e:
+            log(f"NM WirelessEnabled note: {e}")
+
+    def _all_props(self):
+        return {
+            "AirplaneMode": dbus.Boolean(self._airplane),
+            "HardwareAirplaneMode": dbus.Boolean(False),
+            "HasAirplaneMode": dbus.Boolean(True),
+            "ShouldShowAirplaneMode": dbus.Boolean(True),
+            "BluetoothAirplaneMode": dbus.Boolean(self._bt_airplane),
+            "BluetoothHardwareAirplaneMode": dbus.Boolean(False),
+            "BluetoothHasAirplaneMode": dbus.Boolean(self._bt_has),
+        }
+
+    @dbus.service.method(PROPS_IFACE, in_signature="ss", out_signature="v")
+    def Get(self, interface, prop):
+        if interface == RFKILL_IFACE:
+            props = self._all_props()
+            if prop in props:
+                return props[prop]
+        raise dbus.exceptions.DBusException(f"Unknown property {interface}.{prop}")
+
+    @dbus.service.method(PROPS_IFACE, in_signature="s", out_signature="a{sv}")
+    def GetAll(self, interface):
+        if interface == RFKILL_IFACE:
+            return self._all_props()
+        return {}
+
+    @dbus.service.method(PROPS_IFACE, in_signature="ssv", out_signature="")
+    def Set(self, interface, prop, value):
+        if interface != RFKILL_IFACE:
+            raise dbus.exceptions.DBusException(f"Unknown interface {interface}")
+        if prop == "BluetoothAirplaneMode":
+            ap = bool(value)
+            log(f"Set BluetoothAirplaneMode={ap}")
+            self._set_bt_powered(not ap)
+        elif prop == "AirplaneMode":
+            ap = bool(value)
+            log(f"Set AirplaneMode={ap}")
+            self._airplane = ap
+            self._set_bt_powered(not ap)
+            self._set_wifi_enabled(not ap)
+            self.PropertiesChanged(
+                RFKILL_IFACE,
+                {
+                    "AirplaneMode": dbus.Boolean(self._airplane),
+                    "BluetoothAirplaneMode": dbus.Boolean(self._bt_airplane),
+                },
+                [],
+            )
+        else:
+            raise dbus.exceptions.DBusException(f"Read-only or unknown property {prop}")
+
+    @dbus.service.signal(PROPS_IFACE, signature="sa{sv}as")
+    def PropertiesChanged(self, interface, changed, invalidated):
+        pass
+
+
+def main():
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    session_bus = dbus.SessionBus()
+    system_bus = dbus.SystemBus()
+    bus_name = dbus.service.BusName(
+        RFKILL_BUS, session_bus, allow_replacement=True, replace_existing=True
+    )
+    svc = RfkillService(session_bus, system_bus)
+    log(f"serving {RFKILL_BUS}")
+
+    loop = GLib.MainLoop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, loop.quit)
+    loop.run()
+    del svc, bus_name
+
+
+if __name__ == "__main__":
+    main()

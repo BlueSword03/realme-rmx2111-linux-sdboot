@@ -18,6 +18,7 @@ stop_phosh() {
     pkill -x pipewire 2>/dev/null || true
     pkill -f rmx-brightness-daemon 2>/dev/null || true
     pkill -f rmx-session-daemon 2>/dev/null || true
+    pkill -f rmx-rfkill-daemon 2>/dev/null || true
     pkill -x sway 2>/dev/null || true
     pkill -x weston 2>/dev/null || true
     pkill -x wvkbd-mobintl 2>/dev/null || true
@@ -163,6 +164,9 @@ if [ -x /sbin/rmx-brightness-daemon ]; then
 fi
 if [ -x /sbin/rmx-session-daemon ]; then
     /sbin/rmx-session-daemon >/tmp/rmx-session.log 2>&1 &
+fi
+if [ -x /sbin/rmx-rfkill-daemon ]; then
+    /sbin/rmx-rfkill-daemon >/tmp/rmx-rfkill.log 2>&1 &
 fi
 sleep 0.4
 if [ -x /usr/bin/squeekboard ]; then

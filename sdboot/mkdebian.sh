@@ -145,7 +145,7 @@ overlay() {
     # Debian 专属 /init、firstboot 与 XFCE 桌面启停脚本
     install -m 0755 "$DSRC/init" "$RFS/init"
     install -m 0755 "$DSRC/sbin/debian-firstboot" "$RFS/sbin/debian-firstboot"
-    for f in start-xfce stop-xfce display-mode start-xorg start-wayland start-phosh fix-touch-abs rmx-brightness-daemon rmx-lowbatt-guard rmx-session-daemon rmx-bt-bridge reboot poweroff; do
+    for f in start-xfce stop-xfce display-mode start-xorg start-wayland start-phosh fix-touch-abs rmx-brightness-daemon rmx-lowbatt-guard rmx-session-daemon rmx-bt-bridge rmx-rfkill-daemon reboot poweroff; do
         [[ -f "$DSRC/sbin/$f" ]] && install -m 0755 "$DSRC/sbin/$f" "$RFS/sbin/$f"
     done
     if [[ -x "$RFS/sbin/start-phosh" ]]; then
@@ -178,6 +178,10 @@ overlay() {
     if [[ -f "$DSRC/etc/dbus-1/system.d/99-rmx-bluetooth.conf" ]]; then
         mkdir -p "$RFS/etc/dbus-1/system.d"
         install -m 0644 "$DSRC/etc/dbus-1/system.d/99-rmx-bluetooth.conf" "$RFS/etc/dbus-1/system.d/99-rmx-bluetooth.conf"
+    fi
+    if [[ -f "$DSRC/etc/bluetooth/main.conf" ]]; then
+        mkdir -p "$RFS/etc/bluetooth"
+        install -m 0644 "$DSRC/etc/bluetooth/main.conf" "$RFS/etc/bluetooth/main.conf"
     fi
     if [[ -d "$DSRC/usr/share/alsa/ucm2/conf.d/mt6853-mt6359" ]]; then
         mkdir -p "$RFS/usr/share/alsa/ucm2/conf.d/mt6853-mt6359"
