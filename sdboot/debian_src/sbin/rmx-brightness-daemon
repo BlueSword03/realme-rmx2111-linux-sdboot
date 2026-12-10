@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """Lightweight org.gnome.SettingsDaemon.Power.Screen D-Bus service for Phosh on RMX2111.
 
-Bridges Phosh's quick-settings brightness slider (0..100 int32) to
-/sys/class/backlight/lcd-backlight (fallback: /sys/class/leds/lcd-backlight),
-with perceptual gamma curve, non-zero minimum floor, and debounced persistence.
+- Bridges Phosh's quick-settings brightness slider (0..100 int32) to
+  /sys/class/backlight/lcd-backlight (fallback: /sys/class/leds/lcd-backlight),
+  with perceptual gamma curve, non-zero minimum floor, and debounced persistence.
+- Implements Automatic Screen Brightness linked to GNOME Settings
+  (org.gnome.settings-daemon.plugins.power ambient-enabled) via
+  net.hadess.SensorProxy (ClaimLight / ReleaseLight / LightLevel), with
+  smooth ramping, manual slider bias offset, and DPMS screen-off safety guard.
 """
 import math
 import os
@@ -13,21 +17,41 @@ import sys
 import dbus
 import dbus.mainloop.glib
 import dbus.service
-from gi.repository import GLib
+from gi.repository import Gio, GLib
 
 BUS_NAME = "org.gnome.SettingsDaemon.Power"
 OBJ_PATH = "/org/gnome/SettingsDaemon/Power"
 SCREEN_IFACE = "org.gnome.SettingsDaemon.Power.Screen"
 PROPS_IFACE = "org.freedesktop.DBus.Properties"
+DBUS_IFACE = "org.freedesktop.DBus"
+
+SENSOR_BUS = "net.hadess.SensorProxy"
+SENSOR_PATH = "/net/hadess/SensorProxy"
+SENSOR_IFACE = "net.hadess.SensorProxy"
+
+POWER_SCHEMA = "org.gnome.settings-daemon.plugins.power"
+AMBIENT_KEY = "ambient-enabled"
 
 GAMMA = 1.8
 DEFAULT_PCT = 65
 STATE_FILE = os.path.expanduser("~/.config/phosh/brightness")
 
+# Auto-brightness tuning
+ALS_EMA_ALPHA = 0.25
+ALS_DEADBAND_PCT = 4
+ALS_RAMP_STEP_MS = 45
+ALS_RAMP_STEP_PCT = 2
+USER_BIAS_MAX = 35
+
 CANDIDATES = (
     "/sys/class/backlight/lcd-backlight",
     "/sys/class/leds/lcd-backlight",
 )
+
+
+def log(msg):
+    sys.stdout.write(f"[rmx-brightness] {msg}\n")
+    sys.stdout.flush()
 
 
 def find_backlight_dir():
@@ -47,6 +71,14 @@ def read_int(path, default=0):
         return default
 
 
+def lux_to_pct(lux):
+    """Perceptual logarithmic lux -> brightness% curve for RMX2111 LCD."""
+    lux = max(0.0, float(lux))
+    # 0 lux -> 15%, 10 lux -> 39%, 65 lux -> 58%, 200 lux -> 69%, 1000 lux -> 86%, 4000+ lux -> 100%
+    pct = 15.0 + 23.5 * math.log10(lux + 1.0)
+    return max(15, min(100, int(round(pct))))
+
+
 class BrightnessBackend:
     def __init__(self):
         self.base = find_backlight_dir()
@@ -58,6 +90,14 @@ class BrightnessBackend:
         self.pct = DEFAULT_PCT
         self._save_src = None
         self._init_level()
+
+    def is_panel_off(self):
+        """Return True if kernel DPMS currently has the backlight off (0)."""
+        cur_hw = read_int(os.path.join(self.base, "brightness"), -1)
+        if cur_hw == 0:
+            return True
+        bl_power = read_int(os.path.join(self.base, "bl_power"), 0)
+        return bl_power != 0
 
     def pct_to_hw(self, pct):
         pct = max(0, min(100, int(pct)))
@@ -92,13 +132,12 @@ class BrightnessBackend:
             self.pct = saved
         else:
             cur_hw = read_int(os.path.join(self.base, "brightness"), self.max_hw)
-            # If boot defaulted to max (4095), start at a comfortable DEFAULT_PCT
             self.pct = DEFAULT_PCT if cur_hw >= self.max_hw else self.hw_to_pct(cur_hw)
         try:
-            self._write_hw(self.pct_to_hw(self.pct))
+            if not self.is_panel_off():
+                self._write_hw(self.pct_to_hw(self.pct))
         except Exception as e:
-            sys.stderr.write(f"[rmx-brightness] init write failed ({self.base}): {e}\n")
-            sys.stderr.flush()
+            log(f"init write failed ({self.base}): {e}")
 
     def _flush_state(self):
         self._save_src = None
@@ -109,7 +148,7 @@ class BrightnessBackend:
                 f.write(f"{self.pct}\n")
             os.replace(tmp, STATE_FILE)
         except Exception as e:
-            sys.stderr.write(f"[rmx-brightness] save state failed: {e}\n")
+            log(f"save state failed: {e}")
         return False
 
     def schedule_save(self):
@@ -120,8 +159,10 @@ class BrightnessBackend:
     def get_pct(self):
         return int(self.pct)
 
-    def set_pct(self, pct):
+    def set_pct(self, pct, skip_if_off=False):
         pct = max(0, min(100, int(pct)))
+        if skip_if_off and self.is_panel_off():
+            return self.pct
         hw = self.pct_to_hw(pct)
         self._write_hw(hw)
         self.pct = pct
@@ -129,10 +170,172 @@ class BrightnessBackend:
         return self.pct
 
 
+class AutoBrightnessController:
+    """Watches GNOME ambient-enabled setting and smoothly tracks SensorProxy LightLevel."""
+
+    def __init__(self, system_bus, service):
+        self.system_bus = system_bus
+        self.service = service
+        self.enabled = False
+        self.claimed = False
+        self._lux_ema = None
+        self._last_base_pct = None
+        self._user_bias = 0
+        self._target_pct = None
+        self._ramp_src = None
+
+        self.settings = None
+        try:
+            source = Gio.SettingsSchemaSource.get_default()
+            if source and source.lookup(POWER_SCHEMA, True):
+                self.settings = Gio.Settings.new(POWER_SCHEMA)
+                self.settings.connect(f"changed::{AMBIENT_KEY}", self._on_setting_changed)
+                self.enabled = bool(self.settings.get_boolean(AMBIENT_KEY))
+                log(f"auto-brightness setting {AMBIENT_KEY}={self.enabled}")
+        except Exception as e:
+            log(f"gsettings unavailable (auto-brightness disabled): {e}")
+
+        try:
+            self.system_bus.add_signal_receiver(
+                self._on_sensor_props,
+                dbus_interface=PROPS_IFACE,
+                signal_name="PropertiesChanged",
+                bus_name=SENSOR_BUS,
+                path=SENSOR_PATH,
+            )
+            self.system_bus.add_signal_receiver(
+                self._on_sensor_owner_changed,
+                dbus_interface=DBUS_IFACE,
+                signal_name="NameOwnerChanged",
+                arg0=SENSOR_BUS,
+            )
+        except Exception as e:
+            log(f"SensorProxy signal subscribe warning: {e}")
+
+        if self.enabled:
+            self._claim_light()
+
+    def _on_setting_changed(self, settings, _key):
+        want = bool(settings.get_boolean(AMBIENT_KEY))
+        if want == self.enabled:
+            return
+        self.enabled = want
+        log(f"auto-brightness -> {'ENABLED' if want else 'DISABLED'}")
+        if want:
+            self._user_bias = 0
+            self._lux_ema = None
+            self._claim_light()
+        else:
+            self._stop_ramp()
+            self._release_light()
+
+    def _on_sensor_owner_changed(self, _name, _old_owner, new_owner):
+        if new_owner == "":
+            self.claimed = False
+        elif self.enabled:
+            log("SensorProxy appeared -> claiming light sensor")
+            self._claim_light()
+
+    def _claim_light(self):
+        if self.claimed:
+            return
+        try:
+            proxy = self.system_bus.get_object(SENSOR_BUS, SENSOR_PATH)
+            props = dbus.Interface(proxy, PROPS_IFACE)
+            has_als = bool(props.Get(SENSOR_IFACE, "HasAmbientLight"))
+            if not has_als:
+                log("SensorProxy reports HasAmbientLight=False")
+                return
+            iface = dbus.Interface(proxy, SENSOR_IFACE)
+            iface.ClaimLight()
+            self.claimed = True
+            log("claimed ambient light sensor from net.hadess.SensorProxy")
+        except Exception as e:
+            log(f"ClaimLight deferred ({e})")
+
+    def _release_light(self):
+        if not self.claimed:
+            return
+        try:
+            proxy = self.system_bus.get_object(SENSOR_BUS, SENSOR_PATH)
+            iface = dbus.Interface(proxy, SENSOR_IFACE)
+            iface.ReleaseLight()
+            log("released ambient light sensor")
+        except Exception as e:
+            log(f"ReleaseLight note: {e}")
+        self.claimed = False
+
+    def on_manual_change(self, manual_pct):
+        """User manually adjusted brightness: preserve as relative bias while auto is enabled."""
+        self._stop_ramp()
+        if self.enabled and self._last_base_pct is not None:
+            bias = int(manual_pct) - int(self._last_base_pct)
+            self._user_bias = max(-USER_BIAS_MAX, min(USER_BIAS_MAX, bias))
+
+    def _on_sensor_props(self, iface, changed, _invalidated):
+        if not self.enabled or iface != SENSOR_IFACE or "LightLevel" not in changed:
+            return
+        lux = float(changed["LightLevel"])
+        if self._lux_ema is None:
+            self._lux_ema = lux
+        else:
+            self._lux_ema = ALS_EMA_ALPHA * lux + (1.0 - ALS_EMA_ALPHA) * self._lux_ema
+
+        base_pct = lux_to_pct(self._lux_ema)
+        self._last_base_pct = base_pct
+        target = max(5, min(100, base_pct + self._user_bias))
+        cur = self.service.backend.get_pct()
+        if abs(target - cur) >= ALS_DEADBAND_PCT:
+            self._target_pct = target
+            if self._ramp_src is None:
+                self._ramp_src = GLib.timeout_add(ALS_RAMP_STEP_MS, self._ramp_tick)
+
+    def _stop_ramp(self):
+        if self._ramp_src is not None:
+            GLib.source_remove(self._ramp_src)
+            self._ramp_src = None
+        self._target_pct = None
+
+    def _ramp_tick(self):
+        if not self.enabled or self._target_pct is None:
+            self._ramp_src = None
+            return False
+        if self.service.backend.is_panel_off():
+            # Never turn backlight on while DSI DPMS is asleep
+            self._ramp_src = None
+            return False
+
+        cur = self.service.backend.get_pct()
+        diff = self._target_pct - cur
+        if abs(diff) <= ALS_RAMP_STEP_PCT:
+            nxt = self._target_pct
+        elif diff > 0:
+            nxt = cur + ALS_RAMP_STEP_PCT
+        else:
+            nxt = cur - ALS_RAMP_STEP_PCT
+
+        self.service.apply_auto_pct(nxt)
+        if nxt == self._target_pct:
+            self._ramp_src = None
+            return False
+        return True
+
+    def shutdown(self):
+        self._stop_ramp()
+        self._release_light()
+
+
 class PowerScreenService(dbus.service.Object):
     def __init__(self, bus, backend):
         super().__init__(bus, OBJ_PATH)
         self.backend = backend
+        self.auto_ctrl = None
+
+    def apply_auto_pct(self, pct):
+        old_pct = self.backend.get_pct()
+        new_pct = self.backend.set_pct(pct, skip_if_off=True)
+        if new_pct != old_pct:
+            self.PropertiesChanged(SCREEN_IFACE, {"Brightness": dbus.Int32(new_pct)}, [])
 
     @dbus.service.method(PROPS_IFACE, in_signature="ss", out_signature="v")
     def Get(self, interface, prop):
@@ -152,6 +355,8 @@ class PowerScreenService(dbus.service.Object):
     def Set(self, interface, prop, value):
         if interface == SCREEN_IFACE and prop == "Brightness":
             new_pct = self.backend.set_pct(int(value))
+            if self.auto_ctrl:
+                self.auto_ctrl.on_manual_change(new_pct)
             self.PropertiesChanged(
                 SCREEN_IFACE, {"Brightness": dbus.Int32(new_pct)}, []
             )
@@ -167,36 +372,44 @@ class PowerScreenService(dbus.service.Object):
     @dbus.service.method(SCREEN_IFACE, in_signature="", out_signature="is")
     def StepUp(self):
         new_pct = self.backend.set_pct(self.backend.get_pct() + 5)
+        if self.auto_ctrl:
+            self.auto_ctrl.on_manual_change(new_pct)
         self.PropertiesChanged(SCREEN_IFACE, {"Brightness": dbus.Int32(new_pct)}, [])
         return dbus.Int32(new_pct), dbus.String("DSI-1")
 
     @dbus.service.method(SCREEN_IFACE, in_signature="", out_signature="is")
     def StepDown(self):
         new_pct = self.backend.set_pct(self.backend.get_pct() - 5)
+        if self.auto_ctrl:
+            self.auto_ctrl.on_manual_change(new_pct)
         self.PropertiesChanged(SCREEN_IFACE, {"Brightness": dbus.Int32(new_pct)}, [])
         return dbus.Int32(new_pct), dbus.String("DSI-1")
 
 
 def main():
     dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
-    bus = dbus.SessionBus()
+    session_bus = dbus.SessionBus()
+    system_bus = dbus.SystemBus()
     backend = BrightnessBackend()
     bus_name = dbus.service.BusName(
-        BUS_NAME, bus, allow_replacement=True, replace_existing=True
+        BUS_NAME, session_bus, allow_replacement=True, replace_existing=True
     )
-    service = PowerScreenService(bus, backend)
-    sys.stdout.write(
-        f"[rmx-brightness] serving {BUS_NAME} via {backend.base} "
-        f"(max={backend.max_hw}, min={backend.min_hw}, init={backend.pct}%)\n"
+    service = PowerScreenService(session_bus, backend)
+    auto_ctrl = AutoBrightnessController(system_bus, service)
+    service.auto_ctrl = auto_ctrl
+    log(
+        f"serving {BUS_NAME} via {backend.base} "
+        f"(max={backend.max_hw}, min={backend.min_hw}, init={backend.pct}%)"
     )
-    sys.stdout.flush()
 
     loop = GLib.MainLoop()
     for sig in (signal.SIGTERM, signal.SIGINT):
         GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, loop.quit)
-    loop.run()
-    # Keep references alive for linters / GC safety
-    del service, bus_name
+    try:
+        loop.run()
+    finally:
+        auto_ctrl.shutdown()
+        del auto_ctrl, service, bus_name
 
 
 if __name__ == "__main__":

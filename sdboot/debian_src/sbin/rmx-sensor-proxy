@@ -1,25 +1,35 @@
 #!/usr/bin/env python3
-"""Lightweight net.hadess.SensorProxy daemon bridging MTK /dev/hf_manager to Phosh.
+"""Lightweight net.hadess.SensorProxy (+ Compass) daemon bridging MTK /dev/hf_manager to Phosh.
 
 RMX2111 (MT6853, kernel 4.14.186) runs MTK Sensor Architecture 2.0 (mtk_nanohub
-over SCP) exposed via /dev/hf_manager rather than Linux IIO accelerometer/ALS
-devices, so stock iio-sensor-proxy cannot see the sensors.
+over SCP) exposed via /dev/hf_manager rather than Linux IIO sensor devices, so
+stock iio-sensor-proxy cannot see the sensors.
 
-This daemon runs on the System D-Bus as net.hadess.SensorProxy and:
-- Probes registered sensors via HF_MANAGER_REQUEST_REGISTER_STATUS ioctl.
-- Dynamically enables/disables SENSOR_TYPE_ACCELEROMETER (type 1, lsm6dsm)
-  and SENSOR_TYPE_LIGHT (type 5, stk33502) only while claimed by D-Bus clients,
-  automatically releasing claims if a client disconnects.
-- Converts 3-axis accelerometer readings into standard iio-sensor-proxy
-  orientation states ("normal", "bottom-up", "left-up", "right-up") with
-  low-pass filtering, flat-table tilt guard, angular hysteresis, and debounce.
+This daemon serves on the System D-Bus:
+- net.hadess.SensorProxy at /net/hadess/SensorProxy:
+    * Accelerometer (lsm6dsm, type=1) -> 4-way orientation with EMA, flat guard,
+      angular hysteresis, and debounce.
+    * Ambient Light (stk33502, type=5) -> LightLevel in lux.
+    * Proximity (stk33502, type=8) -> ProximityNear boolean.
+- net.hadess.SensorProxy.Compass at /net/hadess/SensorProxy/Compass:
+    * Magnetometer (mmc5603, type=2) + Accelerometer (type=1) -> tilt-compensated
+      magnetic CompassHeading (0..360 deg, clockwise from North).
+
+Every underlying hardware sensor is enabled on demand only while claimed by at
+least one D-Bus client, and automatically disabled when all claimers release or
+disconnect.
+
+CLI helper:
+    rmx-sensor-proxy --probe   # One-shot read of accel/gyro/mag/als/prox
 """
 import fcntl
 import math
 import os
+import select
 import signal
 import struct
 import sys
+import time
 
 import dbus
 import dbus.mainloop.glib
@@ -29,6 +39,8 @@ from gi.repository import GLib
 SENSOR_BUS = "net.hadess.SensorProxy"
 SENSOR_PATH = "/net/hadess/SensorProxy"
 SENSOR_IFACE = "net.hadess.SensorProxy"
+COMPASS_PATH = "/net/hadess/SensorProxy/Compass"
+COMPASS_IFACE = "net.hadess.SensorProxy.Compass"
 PROPS_IFACE = "org.freedesktop.DBus.Properties"
 DBUS_IFACE = "org.freedesktop.DBus"
 
@@ -36,38 +48,42 @@ HF_DEV = "/dev/hf_manager"
 
 # From drivers/misc/mediatek/sensor/2.0/core/hf_sensor_type.h
 SENSOR_TYPE_ACCELEROMETER = 1
+SENSOR_TYPE_MAGNETIC_FIELD = 2
+SENSOR_TYPE_GYROSCOPE = 4
 SENSOR_TYPE_LIGHT = 5
+SENSOR_TYPE_PROXIMITY = 8
 
 # From drivers/misc/mediatek/sensor/2.0/core/hf_sensor_io.h
 HF_MANAGER_SENSOR_DISABLE = 0
 HF_MANAGER_SENSOR_ENABLE = 1
 DATA_ACTION = 0
 
-# struct hf_manager_cmd: 4 bytes header + 48 bytes data = 52 bytes
 HF_CMD_SIZE = 52
-# struct hf_manager_event: int64 ts + 4 bytes header + int32 word[16] = 76 bytes
 HF_EVENT_FMT = "<qBBBB16i"
 HF_EVENT_SIZE = struct.calcsize(HF_EVENT_FMT)
 assert HF_EVENT_SIZE == 76
 
-# struct ioctl_packet: uint8 sensor_type, uint8 pad[3], int8 byte[64] = 68 bytes
-# _IOWR('a', 1, struct ioctl_packet) -> dir=3, size=68, type='a'(0x61), nr=1
 IOCTL_PACKET_SIZE = 68
 HF_MANAGER_REQUEST_REGISTER_STATUS = (3 << 30) | (IOCTL_PACKET_SIZE << 16) | (ord("a") << 8) | 1
 HF_MANAGER_REQUEST_SENSOR_INFO = (3 << 30) | (IOCTL_PACKET_SIZE << 16) | (ord("a") << 8) | 6
 
-ACCEL_DELAY_NS = 150_000_000  # ~6.7 Hz (responsive yet very low power)
-LIGHT_DELAY_NS = 500_000_000  # 2 Hz
+ACCEL_DELAY_NS = 150_000_000   # ~6.7 Hz
+MAG_DELAY_NS = 200_000_000     # 5 Hz
+LIGHT_DELAY_NS = 500_000_000   # 2 Hz
+PROX_DELAY_NS = 200_000_000    # on-change
 
 # Orientation calculation parameters
 EMA_ALPHA = 0.35
-FLAT_TILT_MAX_DEG = 65.0  # >65 deg from vertical (~25 deg from flat) -> hold orientation
-HYST_HALF_WIDTH_DEG = 30.0  # 30 deg dead-zone around 45 deg diagonals
+FLAT_TILT_MAX_DEG = 65.0
+HYST_HALF_WIDTH_DEG = 30.0
 STABLE_SAMPLES_REQUIRED = 2
 
-# Optional axis sign override via env for quick calibration if ever needed:
-# RMX_ACCEL_SWAP_LR=1 swaps left-up and right-up.
+# Compass smoothing
+COMPASS_ALPHA = 0.25
+COMPASS_REPORT_DELTA_DEG = 1.5
+
 SWAP_LR = os.environ.get("RMX_ACCEL_SWAP_LR", "0") == "1"
+PROX_INVERT = os.environ.get("RMX_PROX_INVERT", "0") == "1"
 
 
 def log(msg):
@@ -79,20 +95,28 @@ class HfManagerClient:
     def __init__(self, dev_path=HF_DEV):
         self.dev_path = dev_path
         self.fd = os.open(dev_path, os.O_RDWR | os.O_NONBLOCK)
-        self.accel_gain = 1000.0
-        self.light_gain = 1.0
-        self.has_accel = self._is_registered(SENSOR_TYPE_ACCELEROMETER)
-        self.has_light = self._is_registered(SENSOR_TYPE_LIGHT)
-        if self.has_accel:
-            g, name, vendor = self._get_info(SENSOR_TYPE_ACCELEROMETER)
-            if g > 0:
-                self.accel_gain = float(g)
-            log(f"accelerometer registered: {name} ({vendor}), gain={self.accel_gain}")
-        if self.has_light:
-            g, name, vendor = self._get_info(SENSOR_TYPE_LIGHT)
-            if g > 0:
-                self.light_gain = float(g)
-            log(f"light sensor registered: {name} ({vendor}), gain={self.light_gain}")
+        self.gains = {
+            SENSOR_TYPE_ACCELEROMETER: 1000.0,
+            SENSOR_TYPE_MAGNETIC_FIELD: 100.0,
+            SENSOR_TYPE_GYROSCOPE: 1000000.0,
+            SENSOR_TYPE_LIGHT: 1.0,
+            SENSOR_TYPE_PROXIMITY: 1.0,
+        }
+        self.enabled = {}
+        self.has_accel = self._probe_sensor(SENSOR_TYPE_ACCELEROMETER, "accelerometer")
+        self.has_mag = self._probe_sensor(SENSOR_TYPE_MAGNETIC_FIELD, "magnetometer")
+        self.has_gyro = self._probe_sensor(SENSOR_TYPE_GYROSCOPE, "gyroscope")
+        self.has_light = self._probe_sensor(SENSOR_TYPE_LIGHT, "light")
+        self.has_prox = self._probe_sensor(SENSOR_TYPE_PROXIMITY, "proximity")
+
+    def _probe_sensor(self, sensor_type, label):
+        if not self._is_registered(sensor_type):
+            return False
+        g, name, vendor = self._get_info(sensor_type)
+        if g > 0:
+            self.gains[sensor_type] = float(g)
+        log(f"{label} registered: {name} ({vendor}), gain={self.gains[sensor_type]}")
+        return True
 
     def _is_registered(self, sensor_type):
         buf = bytearray(IOCTL_PACKET_SIZE)
@@ -109,7 +133,6 @@ class HfManagerClient:
         buf[0] = sensor_type
         try:
             fcntl.ioctl(self.fd, HF_MANAGER_REQUEST_SENSOR_INFO, buf, True)
-            # struct sensor_info inside packet.byte[0..39]: u8 type, u8 pad[3], u32 gain, char name[16], char vendor[16]
             _st, gain, raw_name, raw_vendor = struct.unpack_from("<B3xI16s16s", buf, 4)
             name = raw_name.split(b"\x00", 1)[0].decode("ascii", errors="replace")
             vendor = raw_vendor.split(b"\x00", 1)[0].decode("ascii", errors="replace")
@@ -119,6 +142,9 @@ class HfManagerClient:
             return 0, "unknown", "unknown"
 
     def set_enabled(self, sensor_type, enable, delay_ns=ACCEL_DELAY_NS):
+        enable = bool(enable)
+        if self.enabled.get(sensor_type, False) == enable:
+            return
         if enable:
             batch = struct.pack("<qq", delay_ns, 0)
             payload = batch + b"\x00" * (48 - len(batch))
@@ -127,6 +153,7 @@ class HfManagerClient:
             cmd = struct.pack("<BBBB", sensor_type, HF_MANAGER_SENSOR_DISABLE, 0, 0) + b"\x00" * 48
         assert len(cmd) == HF_CMD_SIZE
         os.write(self.fd, cmd)
+        self.enabled[sensor_type] = enable
 
     def read_events(self):
         events = []
@@ -136,23 +163,129 @@ class HfManagerClient:
             return events
         for off in range(0, len(raw) - HF_EVENT_SIZE + 1, HF_EVENT_SIZE):
             unpacked = struct.unpack_from(HF_EVENT_FMT, raw, off)
-            ts = unpacked[0]
-            stype = unpacked[1]
-            acc = unpacked[2]
-            action = unpacked[3]
-            words = unpacked[5:]
-            events.append((ts, stype, acc, action, words))
+            events.append((unpacked[0], unpacked[1], unpacked[2], unpacked[3], unpacked[5:]))
         return events
 
     def close(self):
         if self.fd is not None:
-            for st in (SENSOR_TYPE_ACCELEROMETER, SENSOR_TYPE_LIGHT):
-                try:
-                    self.set_enabled(st, False)
-                except OSError:
-                    pass
+            for st in list(self.enabled.keys()):
+                if self.enabled.get(st):
+                    try:
+                        self.set_enabled(st, False)
+                    except OSError:
+                        pass
             os.close(self.fd)
             self.fd = None
+
+
+class CompassService(dbus.service.Object):
+    """Implements net.hadess.SensorProxy.Compass at /net/hadess/SensorProxy/Compass."""
+
+    def __init__(self, system_bus, parent):
+        super().__init__(system_bus, COMPASS_PATH)
+        self.parent = parent
+        self.heading = -1.0
+        self._sin_ema = 0.0
+        self._cos_ema = 0.0
+        self._ema_init = False
+
+    def reset(self):
+        self._ema_init = False
+        if self.heading != -1.0:
+            self.heading = -1.0
+            self.PropertiesChanged(COMPASS_IFACE, {"CompassHeading": dbus.Double(-1.0)}, [])
+
+    def update_from_mag(self, mx, my, mz, ax, ay, az):
+        # Tilt-compensated magnetic heading in Android/MTK sensor frame:
+        # +X right, +Y top, +Z out of screen; (ax, ay, az) points UP (against gravity).
+        g_norm = math.sqrt(ax * ax + ay * ay + az * az)
+        m_norm = math.sqrt(mx * mx + my * my + mz * mz)
+        if g_norm < 3.0 or m_norm < 1.0:
+            return
+
+        ux, uy, uz = ax / g_norm, ay / g_norm, az / g_norm
+        # East = M x U
+        ex = my * uz - mz * uy
+        ey = mz * ux - mx * uz
+        ez = mx * uy - my * ux
+        e_norm = math.sqrt(ex * ex + ey * ey + ez * ez)
+        if e_norm < 1e-3:
+            return
+        ex, ey, ez = ex / e_norm, ey / e_norm, ez / e_norm
+
+        # North = U x E
+        nx = uy * ez - uz * ey
+        ny = uz * ex - ux * ez
+        nz = ux * ey - uy * ex
+
+        # If held nearly upright (|uy| > 0.707), measure pointing of rear camera (-Z);
+        # otherwise measure pointing of top edge (+Y).
+        if abs(uy) > 0.707:
+            east_comp = -ez
+            north_comp = -nz
+        else:
+            east_comp = ey
+            north_comp = ny
+
+        rad = math.atan2(east_comp, north_comp)
+        s = math.sin(rad)
+        c = math.cos(rad)
+        if not self._ema_init:
+            self._sin_ema = s
+            self._cos_ema = c
+            self._ema_init = True
+        else:
+            a = COMPASS_ALPHA
+            self._sin_ema = a * s + (1.0 - a) * self._sin_ema
+            self._cos_ema = a * c + (1.0 - a) * self._cos_ema
+
+        deg = math.degrees(math.atan2(self._sin_ema, self._cos_ema))
+        if deg < 0.0:
+            deg += 360.0
+        deg = round(deg, 1)
+
+        if self.heading < 0.0:
+            diff = 360.0
+        else:
+            diff = abs(deg - self.heading)
+            if diff > 180.0:
+                diff = 360.0 - diff
+
+        if diff >= COMPASS_REPORT_DELTA_DEG:
+            self.heading = deg
+            self.PropertiesChanged(COMPASS_IFACE, {"CompassHeading": dbus.Double(self.heading)}, [])
+
+    def _all_props(self):
+        return {
+            "HasCompass": dbus.Boolean(self.parent.has_compass),
+            "CompassHeading": dbus.Double(self.heading),
+        }
+
+    @dbus.service.method(COMPASS_IFACE, in_signature="", out_signature="", sender_keyword="sender")
+    def ClaimCompass(self, sender=None):
+        self.parent.claim_compass(sender)
+
+    @dbus.service.method(COMPASS_IFACE, in_signature="", out_signature="", sender_keyword="sender")
+    def ReleaseCompass(self, sender=None):
+        self.parent.release_compass(sender)
+
+    @dbus.service.method(PROPS_IFACE, in_signature="ss", out_signature="v")
+    def Get(self, interface, prop):
+        if interface == COMPASS_IFACE:
+            props = self._all_props()
+            if prop in props:
+                return props[prop]
+        raise dbus.exceptions.DBusException(f"Unknown property {interface}.{prop}")
+
+    @dbus.service.method(PROPS_IFACE, in_signature="s", out_signature="a{sv}")
+    def GetAll(self, interface):
+        if interface == COMPASS_IFACE:
+            return self._all_props()
+        return {}
+
+    @dbus.service.signal(PROPS_IFACE, signature="sa{sv}as")
+    def PropertiesChanged(self, interface, changed, invalidated):
+        pass
 
 
 class SensorProxyService(dbus.service.Object):
@@ -160,12 +293,19 @@ class SensorProxyService(dbus.service.Object):
         super().__init__(system_bus, SENSOR_PATH)
         self.bus = system_bus
         self.hf = hf
+        self.has_compass = bool(hf.has_mag and hf.has_accel)
+        self.compass = CompassService(system_bus, self)
 
         self._accel_claimers = set()
         self._light_claimers = set()
+        self._prox_claimers = set()
+        self._compass_claimers = set()
 
         self._orientation = "undefined"
         self._light_level = 0.0
+        self._light_seen = False
+        self._prox_near = False
+        self._prox_seen = False
 
         # EMA filtered acceleration in m/s^2
         self._ema_init = False
@@ -184,7 +324,7 @@ class SensorProxyService(dbus.service.Object):
         )
         GLib.io_add_watch(self.hf.fd, GLib.IO_IN, self._on_hf_readable)
 
-    def _on_name_owner_changed(self, name, old_owner, new_owner):
+    def _on_name_owner_changed(self, name, _old_owner, new_owner):
         if new_owner != "":
             return
         if name in self._accel_claimers:
@@ -193,14 +333,25 @@ class SensorProxyService(dbus.service.Object):
         if name in self._light_claimers:
             log(f"client {name} vanished -> releasing light")
             self._release_light(name)
+        if name in self._prox_claimers:
+            log(f"client {name} vanished -> releasing proximity")
+            self._release_prox(name)
+        if name in self._compass_claimers:
+            log(f"client {name} vanished -> releasing compass")
+            self.release_compass(name)
 
-    def _update_accel_state(self):
-        want = len(self._accel_claimers) > 0
+    def _sync_accel_hw(self):
+        want = bool(self._accel_claimers or self._compass_claimers)
         if not self.hf.has_accel:
             return
         try:
+            was = self.hf.enabled.get(SENSOR_TYPE_ACCELEROMETER, False)
             self.hf.set_enabled(SENSOR_TYPE_ACCELEROMETER, want, ACCEL_DELAY_NS)
-            log(f"accelerometer {'ENABLED' if want else 'DISABLED'} (claimers={len(self._accel_claimers)})")
+            if was != want:
+                log(
+                    f"accelerometer {'ENABLED' if want else 'DISABLED'} "
+                    f"(accel={len(self._accel_claimers)}, compass={len(self._compass_claimers)})"
+                )
             if not want:
                 self._ema_init = False
                 self._candidate_orient = None
@@ -208,27 +359,77 @@ class SensorProxyService(dbus.service.Object):
         except OSError as e:
             log(f"failed to toggle accelerometer ({want}): {e}")
 
-    def _update_light_state(self):
+    def _sync_light_hw(self):
         want = len(self._light_claimers) > 0
         if not self.hf.has_light:
             return
         try:
+            was = self.hf.enabled.get(SENSOR_TYPE_LIGHT, False)
             self.hf.set_enabled(SENSOR_TYPE_LIGHT, want, LIGHT_DELAY_NS)
-            log(f"light sensor {'ENABLED' if want else 'DISABLED'} (claimers={len(self._light_claimers)})")
+            if was != want:
+                log(f"light sensor {'ENABLED' if want else 'DISABLED'} (claimers={len(self._light_claimers)})")
+            if not want:
+                self._light_seen = False
         except OSError as e:
             log(f"failed to toggle light sensor ({want}): {e}")
+
+    def _sync_prox_hw(self):
+        want = len(self._prox_claimers) > 0
+        if not self.hf.has_prox:
+            return
+        try:
+            was = self.hf.enabled.get(SENSOR_TYPE_PROXIMITY, False)
+            self.hf.set_enabled(SENSOR_TYPE_PROXIMITY, want, PROX_DELAY_NS)
+            if was != want:
+                log(f"proximity sensor {'ENABLED' if want else 'DISABLED'} (claimers={len(self._prox_claimers)})")
+            if not want:
+                self._prox_seen = False
+                if self._prox_near:
+                    self._prox_near = False
+                    self.PropertiesChanged(SENSOR_IFACE, {"ProximityNear": dbus.Boolean(False)}, [])
+        except OSError as e:
+            log(f"failed to toggle proximity sensor ({want}): {e}")
+
+    def _sync_mag_hw(self):
+        want = len(self._compass_claimers) > 0
+        if not self.has_compass:
+            return
+        try:
+            was = self.hf.enabled.get(SENSOR_TYPE_MAGNETIC_FIELD, False)
+            self.hf.set_enabled(SENSOR_TYPE_MAGNETIC_FIELD, want, MAG_DELAY_NS)
+            if was != want:
+                log(f"magnetometer {'ENABLED' if want else 'DISABLED'} (claimers={len(self._compass_claimers)})")
+            if not want:
+                self.compass.reset()
+        except OSError as e:
+            log(f"failed to toggle magnetometer ({want}): {e}")
+        self._sync_accel_hw()
 
     def _release_accel(self, sender):
         if sender in self._accel_claimers:
             self._accel_claimers.remove(sender)
-            if len(self._accel_claimers) == 0:
-                self._update_accel_state()
+            self._sync_accel_hw()
 
     def _release_light(self, sender):
         if sender in self._light_claimers:
             self._light_claimers.remove(sender)
-            if len(self._light_claimers) == 0:
-                self._update_light_state()
+            self._sync_light_hw()
+
+    def _release_prox(self, sender):
+        if sender in self._prox_claimers:
+            self._prox_claimers.remove(sender)
+            self._sync_prox_hw()
+
+    def claim_compass(self, sender):
+        self._compass_claimers.add(sender)
+        log(f"ClaimCompass by {sender} (total={len(self._compass_claimers)})")
+        self._sync_mag_hw()
+
+    def release_compass(self, sender):
+        if sender in self._compass_claimers:
+            log(f"ReleaseCompass by {sender}")
+            self._compass_claimers.remove(sender)
+            self._sync_mag_hw()
 
     def _classify_orientation(self, ax, ay, az):
         mag_xyz = math.sqrt(ax * ax + ay * ay + az * az)
@@ -238,17 +439,10 @@ class SensorProxyService(dbus.service.Object):
         mag_xy = math.hypot(ax, ay)
         tilt_from_vertical = math.degrees(math.atan2(abs(az), mag_xy))
         if tilt_from_vertical > FLAT_TILT_MAX_DEG:
-            # Phone is nearly flat on a surface: keep current orientation,
-            # or default to "normal" if not yet initialized.
             if self._orientation == "undefined":
                 return "normal"
             return None
 
-        # Android / MTK proper acceleration axes:
-        #   upright portrait:        ay > 0, ax ~ 0 -> angle ~   0 deg -> "normal"
-        #   upside-down portrait:    ay < 0, ax ~ 0 -> angle ~ 180 deg -> "bottom-up"
-        #   90 deg CCW (right up):   ax > 0, ay ~ 0 -> angle ~ +90 deg -> "right-up"
-        #   90 deg CW  (left up):    ax < 0, ay ~ 0 -> angle ~ -90 deg -> "left-up"
         angle = math.degrees(math.atan2(ax, ay))
         right_str = "left-up" if SWAP_LR else "right-up"
         left_str = "right-up" if SWAP_LR else "left-up"
@@ -265,9 +459,10 @@ class SensorProxyService(dbus.service.Object):
         return None
 
     def _handle_accel(self, words):
-        gx = words[0] / self.hf.accel_gain
-        gy = words[1] / self.hf.accel_gain
-        gz = words[2] / self.hf.accel_gain
+        gain = self.hf.gains[SENSOR_TYPE_ACCELEROMETER]
+        gx = words[0] / gain
+        gy = words[1] / gain
+        gz = words[2] / gain
 
         if not self._ema_init:
             self._ax, self._ay, self._az = gx, gy, gz
@@ -277,6 +472,9 @@ class SensorProxyService(dbus.service.Object):
             self._ax = a * gx + (1.0 - a) * self._ax
             self._ay = a * gy + (1.0 - a) * self._ay
             self._az = a * gz + (1.0 - a) * self._az
+
+        if not self._accel_claimers:
+            return
 
         orient = self._classify_orientation(self._ax, self._ay, self._az)
         if orient is None:
@@ -292,7 +490,6 @@ class SensorProxyService(dbus.service.Object):
             self._candidate_orient = orient
             self._candidate_count = 1
 
-        # Emit immediately on initial "undefined" -> valid transition; debounce later switches
         needed = 1 if self._orientation == "undefined" else STABLE_SAMPLES_REQUIRED
         if self._candidate_count >= needed:
             self._orientation = orient
@@ -308,13 +505,38 @@ class SensorProxyService(dbus.service.Object):
                 [],
             )
 
+    def _handle_mag(self, words):
+        if not self._compass_claimers or not self._ema_init:
+            return
+        gain = self.hf.gains[SENSOR_TYPE_MAGNETIC_FIELD]
+        mx = words[0] / gain
+        my = words[1] / gain
+        mz = words[2] / gain
+        self.compass.update_from_mag(mx, my, mz, self._ax, self._ay, self._az)
+
     def _handle_light(self, words):
-        lux = float(words[0]) / self.hf.light_gain
-        if abs(lux - self._light_level) >= 1.0 or (lux == 0.0 and self._light_level != 0.0):
+        lux = max(0.0, float(words[0]) / self.hf.gains[SENSOR_TYPE_LIGHT])
+        rel_diff = abs(lux - self._light_level) / max(self._light_level, 1.0)
+        if not self._light_seen or abs(lux - self._light_level) >= 2.0 or rel_diff >= 0.10 or (lux == 0.0 and self._light_level != 0.0):
+            self._light_seen = True
             self._light_level = lux
             self.PropertiesChanged(
                 SENSOR_IFACE,
                 {"LightLevel": dbus.Double(self._light_level)},
+                [],
+            )
+
+    def _handle_prox(self, words):
+        # MTK stk33502 on RMX2111: oneshot word[0]==0 when open/far, non-zero when near.
+        raw_val = int(words[0])
+        near = (raw_val == 0) if PROX_INVERT else (raw_val != 0)
+        if not self._prox_seen or near != self._prox_near:
+            self._prox_seen = True
+            self._prox_near = near
+            log(f"proximity -> {'NEAR' if near else 'FAR'} (raw={raw_val}, steps={words[1]})")
+            self.PropertiesChanged(
+                SENSOR_IFACE,
+                {"ProximityNear": dbus.Boolean(self._prox_near)},
                 [],
             )
 
@@ -327,10 +549,14 @@ class SensorProxyService(dbus.service.Object):
         for _ts, stype, _acc, action, words in events:
             if action != DATA_ACTION:
                 continue
-            if stype == SENSOR_TYPE_ACCELEROMETER and self._accel_claimers:
+            if stype == SENSOR_TYPE_ACCELEROMETER and (self._accel_claimers or self._compass_claimers):
                 self._handle_accel(words)
+            elif stype == SENSOR_TYPE_MAGNETIC_FIELD and self._compass_claimers:
+                self._handle_mag(words)
             elif stype == SENSOR_TYPE_LIGHT and self._light_claimers:
                 self._handle_light(words)
+            elif stype == SENSOR_TYPE_PROXIMITY and self._prox_claimers:
+                self._handle_prox(words)
         return True
 
     def _all_props(self):
@@ -340,17 +566,15 @@ class SensorProxyService(dbus.service.Object):
             "HasAmbientLight": dbus.Boolean(self.hf.has_light),
             "LightLevelUnit": dbus.String("lux"),
             "LightLevel": dbus.Double(self._light_level),
-            "HasProximity": dbus.Boolean(False),
-            "ProximityNear": dbus.Boolean(False),
+            "HasProximity": dbus.Boolean(self.hf.has_prox),
+            "ProximityNear": dbus.Boolean(self._prox_near),
         }
 
     @dbus.service.method(SENSOR_IFACE, in_signature="", out_signature="", sender_keyword="sender")
     def ClaimAccelerometer(self, sender=None):
-        was_empty = len(self._accel_claimers) == 0
         self._accel_claimers.add(sender)
         log(f"ClaimAccelerometer by {sender} (total={len(self._accel_claimers)})")
-        if was_empty:
-            self._update_accel_state()
+        self._sync_accel_hw()
 
     @dbus.service.method(SENSOR_IFACE, in_signature="", out_signature="", sender_keyword="sender")
     def ReleaseAccelerometer(self, sender=None):
@@ -359,11 +583,9 @@ class SensorProxyService(dbus.service.Object):
 
     @dbus.service.method(SENSOR_IFACE, in_signature="", out_signature="", sender_keyword="sender")
     def ClaimLight(self, sender=None):
-        was_empty = len(self._light_claimers) == 0
         self._light_claimers.add(sender)
         log(f"ClaimLight by {sender} (total={len(self._light_claimers)})")
-        if was_empty:
-            self._update_light_state()
+        self._sync_light_hw()
 
     @dbus.service.method(SENSOR_IFACE, in_signature="", out_signature="", sender_keyword="sender")
     def ReleaseLight(self, sender=None):
@@ -372,11 +594,14 @@ class SensorProxyService(dbus.service.Object):
 
     @dbus.service.method(SENSOR_IFACE, in_signature="", out_signature="", sender_keyword="sender")
     def ClaimProximity(self, sender=None):
-        log(f"ClaimProximity ignored (HasProximity=False) from {sender}")
+        self._prox_claimers.add(sender)
+        log(f"ClaimProximity by {sender} (total={len(self._prox_claimers)})")
+        self._sync_prox_hw()
 
     @dbus.service.method(SENSOR_IFACE, in_signature="", out_signature="", sender_keyword="sender")
     def ReleaseProximity(self, sender=None):
-        pass
+        log(f"ReleaseProximity by {sender}")
+        self._release_prox(sender)
 
     @dbus.service.method(PROPS_IFACE, in_signature="ss", out_signature="v")
     def Get(self, interface, prop):
@@ -397,7 +622,61 @@ class SensorProxyService(dbus.service.Object):
         pass
 
 
+def run_probe():
+    hf = HfManagerClient(HF_DEV)
+    targets = [
+        (SENSOR_TYPE_ACCELEROMETER, 100_000_000),
+        (SENSOR_TYPE_MAGNETIC_FIELD, 100_000_000),
+        (SENSOR_TYPE_GYROSCOPE, 100_000_000),
+        (SENSOR_TYPE_LIGHT, 200_000_000),
+        (SENSOR_TYPE_PROXIMITY, 100_000_000),
+    ]
+    for st, delay in targets:
+        try:
+            hf.set_enabled(st, True, delay)
+        except OSError as e:
+            print(f"enable {st} failed: {e}")
+
+    latest = {}
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < 1.2:
+        r, _, _ = select.select([hf.fd], [], [], 0.2)
+        if not r:
+            continue
+        for _ts, st, acc, act, words in hf.read_events():
+            if act == DATA_ACTION:
+                latest[st] = (acc, words)
+        if len(latest) >= 5:
+            break
+
+    if SENSOR_TYPE_ACCELEROMETER in latest:
+        g = hf.gains[SENSOR_TYPE_ACCELEROMETER]
+        w = latest[SENSOR_TYPE_ACCELEROMETER][1]
+        print(f"Accelerometer (m/s^2): x={w[0]/g:.3f}, y={w[1]/g:.3f}, z={w[2]/g:.3f}")
+    if SENSOR_TYPE_GYROSCOPE in latest:
+        g = hf.gains[SENSOR_TYPE_GYROSCOPE]
+        w = latest[SENSOR_TYPE_GYROSCOPE][1]
+        print(f"Gyroscope (rad/s):     x={w[0]/g:.4f}, y={w[1]/g:.4f}, z={w[2]/g:.4f}")
+    if SENSOR_TYPE_MAGNETIC_FIELD in latest:
+        g = hf.gains[SENSOR_TYPE_MAGNETIC_FIELD]
+        w = latest[SENSOR_TYPE_MAGNETIC_FIELD][1]
+        print(f"Magnetometer (uT):     x={w[0]/g:.2f}, y={w[1]/g:.2f}, z={w[2]/g:.2f}")
+    if SENSOR_TYPE_LIGHT in latest:
+        g = hf.gains[SENSOR_TYPE_LIGHT]
+        w = latest[SENSOR_TYPE_LIGHT][1]
+        print(f"Ambient Light (lux):   {w[0]/g:.1f}")
+    if SENSOR_TYPE_PROXIMITY in latest:
+        w = latest[SENSOR_TYPE_PROXIMITY][1]
+        near = (w[0] == 0) if PROX_INVERT else (w[0] != 0)
+        print(f"Proximity:             {'NEAR' if near else 'FAR'} (raw={w[0]}, steps={w[1]})")
+    hf.close()
+
+
 def main():
+    if "--probe" in sys.argv[1:]:
+        run_probe()
+        return
+
     if not os.path.exists(HF_DEV):
         log(f"{HF_DEV} not found, exiting")
         sys.exit(1)
@@ -410,7 +689,7 @@ def main():
         SENSOR_BUS, system_bus, allow_replacement=True, replace_existing=True
     )
     svc = SensorProxyService(system_bus, hf)
-    log(f"serving {SENSOR_BUS} at {SENSOR_PATH}")
+    log(f"serving {SENSOR_BUS} at {SENSOR_PATH} and {COMPASS_PATH}")
 
     loop = GLib.MainLoop()
     for sig in (signal.SIGTERM, signal.SIGINT):
