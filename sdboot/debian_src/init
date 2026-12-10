@@ -127,6 +127,17 @@ if [ -x /sbin/wifi-up ] && [ -c /dev/wmtdetect ]; then
     echo "[debian-init] wifi-up launched in background"
 fi
 
+if [ -x /usr/libexec/bluetooth/bluetoothd ] && ! has_proc bluetoothd; then
+    mkdir -p /var/lib/bluetooth
+    /usr/libexec/bluetooth/bluetoothd --experimental >/tmp/bluetoothd.log 2>&1 &
+    echo "[debian-init] bluetoothd started"
+fi
+
+if [ -x /sbin/rmx-bt-bridge ] && [ -c /dev/vhci ]; then
+    /sbin/rmx-bt-bridge >/tmp/rmx-bt-bridge.log 2>&1 &
+    echo "[debian-init] rmx-bt-bridge launched in background"
+fi
+
 if [ -x /lib/elogind/elogind ] && ! has_proc elogind-daemon; then
     /lib/elogind/elogind --daemon >/tmp/elogind.log 2>&1 || true
     sleep 0.3

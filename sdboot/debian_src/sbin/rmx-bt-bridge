@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""Userspace HCI H4 bridge between MTK CONSYS /dev/stpbt and Linux /dev/vhci.
+
+Opens /dev/stpbt (which triggers MTK WMT BT power-on and firmware download),
+verifies controller responsiveness via HCI_Reset, registers a standard Linux
+primary Bluetooth controller (hci0) via /dev/vhci, and bidirectionally relays
+framed HCI H4 packets (Command, ACL, SCO, Event).
+"""
+import errno
+import os
+import select
+import signal
+import struct
+import sys
+import time
+
+STPBT_DEV = "/dev/stpbt"
+VHCI_DEV = "/dev/vhci"
+WMT_READY = "/tmp/wmt-init.ready"
+
+HCI_COMMAND_PKT = 0x01
+HCI_ACLDATA_PKT = 0x02
+HCI_SCODATA_PKT = 0x03
+HCI_EVENT_PKT = 0x04
+HCI_VENDOR_PKT = 0xFF
+HCI_PRIMARY = 0x00
+
+running = True
+
+
+def log(msg):
+    sys.stdout.write(f"[rmx-bt-bridge] {msg}\n")
+    sys.stdout.flush()
+
+
+def handle_sig(signum, _frame):
+    global running
+    log(f"received signal {signum}, shutting down")
+    running = False
+
+
+def wait_for_ready(timeout=20.0):
+    t0 = time.monotonic()
+    while running and time.monotonic() - t0 < timeout:
+        if os.path.exists(STPBT_DEV) and os.path.exists(VHCI_DEV) and os.path.exists(WMT_READY):
+            return True
+        time.sleep(0.2)
+    return os.path.exists(STPBT_DEV) and os.path.exists(VHCI_DEV)
+
+
+def h4_packet_len(buf):
+    """Return total length of the first complete H4 packet in buf, or None if incomplete.
+    Returns -1 if leading byte is invalid and should be dropped to re-sync.
+    """
+    n = len(buf)
+    if n == 0:
+        return None
+    ptype = buf[0]
+    if ptype == HCI_EVENT_PKT:
+        if n < 3:
+            return None
+        total = 3 + buf[2]
+        return total if n >= total else None
+    if ptype == HCI_ACLDATA_PKT:
+        if n < 5:
+            return None
+        dlen = buf[3] | (buf[4] << 8)
+        total = 5 + dlen
+        return total if n >= total else None
+    if ptype == HCI_SCODATA_PKT:
+        if n < 4:
+            return None
+        total = 4 + buf[3]
+        return total if n >= total else None
+    if ptype == HCI_COMMAND_PKT:
+        if n < 4:
+            return None
+        total = 4 + buf[3]
+        return total if n >= total else None
+    return -1
+
+
+def write_all_stpbt(fd, data):
+    view = memoryview(data)
+    off = 0
+    retries = 0
+    while off < len(view):
+        try:
+            w = os.write(fd, view[off:])
+            if w > 0:
+                off += w
+                retries = 0
+                continue
+        except OSError as e:
+            if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+                retries += 1
+                if retries > 50:
+                    raise
+                time.sleep(0.01)
+                continue
+            raise
+        retries += 1
+        if retries > 50:
+            raise OSError(errno.EIO, "short write to /dev/stpbt")
+        time.sleep(0.01)
+
+
+def probe_reset(stp_fd):
+    """Send HCI_Reset directly on /dev/stpbt before exposing hci0."""
+    os.write(stp_fd, bytes([HCI_COMMAND_PKT, 0x03, 0x0C, 0x00]))
+    buf = bytearray()
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < 3.0:
+        r, _, _ = select.select([stp_fd], [], [], 0.2)
+        if not r:
+            continue
+        chunk = os.read(stp_fd, 512)
+        if not chunk:
+            continue
+        buf.extend(chunk)
+        plen = h4_packet_len(buf)
+        if plen and plen > 0:
+            pkt = bytes(buf[:plen])
+            del buf[:plen]
+            if len(pkt) >= 7 and pkt[0] == HCI_EVENT_PKT and pkt[1] == 0x0E and pkt[4] == 0x03 and pkt[5] == 0x0C:
+                log(f"controller HCI_Reset OK (status=0x{pkt[6]:02x})")
+                return pkt[6] == 0x00
+    log("WARN: HCI_Reset timed out before vhci registration")
+    return False
+
+
+def main():
+    signal.signal(signal.SIGTERM, handle_sig)
+    signal.signal(signal.SIGINT, handle_sig)
+
+    if not wait_for_ready():
+        log(f"ERROR: required devices missing ({STPBT_DEV} / {VHCI_DEV})")
+        return 1
+
+    stp_fd = None
+    vhci_fd = None
+    try:
+        log(f"opening {STPBT_DEV} ...")
+        for attempt in range(15):
+            if not running:
+                return 0
+            try:
+                stp_fd = os.open(STPBT_DEV, os.O_RDWR | os.O_NONBLOCK)
+                break
+            except OSError as e:
+                if e.errno == errno.EIO and attempt < 14:
+                    time.sleep(0.3)
+                    continue
+                raise
+        log(f"opened {STPBT_DEV} (fd={stp_fd})")
+
+        probe_reset(stp_fd)
+
+        vhci_fd = os.open(VHCI_DEV, os.O_RDWR | os.O_NONBLOCK)
+        os.write(vhci_fd, bytes([HCI_VENDOR_PKT, HCI_PRIMARY]))
+        log(f"requested primary HCI device on {VHCI_DEV} (fd={vhci_fd})")
+
+        rx_buf = bytearray()
+        poller = select.poll()
+        poller.register(stp_fd, select.POLLIN)
+        poller.register(vhci_fd, select.POLLIN)
+
+        while running:
+            try:
+                events = poller.poll(100)
+            except InterruptedError:
+                continue
+
+            for fd, ev in events:
+                if ev & (select.POLLERR | select.POLLHUP | select.POLLNVAL):
+                    log(f"poll error/hup on fd={fd} mask=0x{ev:x}")
+                    return 1
+
+                if fd == vhci_fd and (ev & select.POLLIN):
+                    while True:
+                        try:
+                            pkt = os.read(vhci_fd, 4096)
+                        except BlockingIOError:
+                            break
+                        if not pkt:
+                            break
+                        if pkt[0] == HCI_VENDOR_PKT:
+                            if len(pkt) >= 4:
+                                dev_id = struct.unpack_from("<H", pkt, 2)[0]
+                                log(f"Linux Bluetooth device registered: hci{dev_id}")
+                            continue
+                        # MT6853 BT 5.2 firmware does not implement legacy HCI_OP_READ_SYNC_TRAIN_PARAMS
+                        # (0x0c77), which Linux 4.14 sends unconditionally during hci_init().
+                        if len(pkt) >= 4 and pkt[0] == HCI_COMMAND_PKT and pkt[1] == 0x77 and pkt[2] == 0x0C:
+                            cc = bytes([
+                                HCI_EVENT_PKT, 0x0E, 0x0B, 0x01, 0x77, 0x0C,
+                                0x00, 0x80, 0x00, 0x00, 0xEE, 0x02, 0x00, 0x00,
+                            ])
+                            os.write(vhci_fd, cc)
+                            log("emulated HCI_OP_READ_SYNC_TRAIN_PARAMS (0x0c77) -> status=0x00")
+                            continue
+                        write_all_stpbt(stp_fd, pkt)
+
+                elif fd == stp_fd and (ev & select.POLLIN):
+                    while True:
+                        try:
+                            chunk = os.read(stp_fd, 4096)
+                        except BlockingIOError:
+                            break
+                        if not chunk:
+                            break
+                        rx_buf.extend(chunk)
+
+                    while rx_buf:
+                        plen = h4_packet_len(rx_buf)
+                        if plen is None:
+                            break
+                        if plen < 0:
+                            bad = rx_buf.pop(0)
+                            log(f"WARN: dropping unexpected H4 sync byte 0x{bad:02x}")
+                            continue
+                        pkt = bytes(rx_buf[:plen])
+                        del rx_buf[:plen]
+                        if pkt[0] == HCI_EVENT_PKT:
+                            if len(pkt) >= 7 and pkt[1] == 0x0E and pkt[6] != 0x00:
+                                oc = pkt[4] | (pkt[5] << 8)
+                                log(f"HCI CmdComplete err: opcode=0x{oc:04x} status=0x{pkt[6]:02x} raw={pkt.hex()}")
+                            elif len(pkt) >= 7 and pkt[1] == 0x0F and pkt[3] != 0x00:
+                                oc = pkt[5] | (pkt[6] << 8)
+                                log(f"HCI CmdStatus err: opcode=0x{oc:04x} status=0x{pkt[3]:02x} raw={pkt.hex()}")
+                        if pkt[0] in (HCI_EVENT_PKT, HCI_ACLDATA_PKT, HCI_SCODATA_PKT):
+                            try:
+                                os.write(vhci_fd, pkt)
+                            except OSError as e:
+                                log(f"WARN: vhci write failed (type=0x{pkt[0]:02x}, len={len(pkt)}): {e}")
+    finally:
+        if vhci_fd is not None:
+            try:
+                os.close(vhci_fd)
+            except OSError:
+                pass
+        if stp_fd is not None:
+            try:
+                os.close(stp_fd)
+            except OSError:
+                pass
+        log("bridge exited cleanly")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

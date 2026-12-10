@@ -100,7 +100,7 @@ if ! id rmx >/dev/null 2>&1; then
         echo "rmx:rmx2111" | chpasswd
     fi
 fi
-for g in video input render tty audio sudo; do
+for g in video input render tty audio sudo bluetooth; do
     getent group "$g" >/dev/null && usermod -aG "$g" rmx
 done
 UID_RMX=$(id -u rmx)
