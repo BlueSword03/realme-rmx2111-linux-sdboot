@@ -7,7 +7,7 @@
 #      下载并解包 Debian 12 bookworm 基础系统 + SSH/Wi-Fi 工具包
 #   2. 注入本仓库静态图形栈 (kms-display/panel/statusd/kmsctl/tapd)、
 #      静态 wmt-init、16 个 CONSYS/Wi-Fi 固件、wifi-up 以及 Debian /init
-#   3. 用 mkfs.ext4 -d（4.14 兼容特性）打包为 2560 MB ext4 镜像 + .gz 压缩包
+#   3. 用 mkfs.ext4 -d（4.14 兼容特性）打包为 4090 MB ext4 镜像 + .gz 压缩包
 #   4. 手机首次启动时，/init 在真机 ARM64 上自动运行 debootstrap --second-stage
 #      与 /sbin/debian-firstboot，完成后自动拉起 sshd (22) 与触摸面板
 #
@@ -29,7 +29,7 @@ IMG_GZ="$OUT/debian.ext4.gz"
 
 SUITE="${SUITE:-bookworm}"
 MIRROR="${MIRROR:-https://mirrors.tuna.tsinghua.edu.cn/debian}"
-SIZE_MB="${SIZE_MB:-2560}"
+SIZE_MB="${SIZE_MB:-4090}"
 FAKEROOT="${FAKEROOT:-fakeroot-tcp}"
 
 # Phase 1 基础包：确保串口 busybox、SSH、Wi-Fi、DHCP、网络诊断、dbus、sudo 开箱即用
