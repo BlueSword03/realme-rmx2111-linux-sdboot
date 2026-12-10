@@ -1,19 +1,28 @@
 #!/usr/bin/env python3
 """Rear LED Flashlight / Torch controller for RMX2111 (MT6360 via /dev/flashlight).
 
+Note: Kernel flashlight_release() turns off the LED as soon as /dev/flashlight
+is closed. Therefore, turning the torch ON spawns a lightweight detached holder
+process that keeps /dev/flashlight open until `rmx-torch off` signals it.
+
 Usage:
   rmx-torch on [level]   # turn torch on (safe torch duty 0..15, default 5)
   rmx-torch off          # turn torch off
   rmx-torch toggle [lvl] # toggle torch state (used by Phosh Torch desktop icon)
-  rmx-torch status       # print current torch state
+  rmx-torch status       # print current torch state (on/off)
 """
 import fcntl
 import os
+import signal
 import struct
+import subprocess
 import sys
+import time
 
 DEV = "/dev/flashlight"
-STATE_FILE = "/tmp/rmx-torch.state"
+RUNTIME_DIR = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+PID_FILE = os.path.join(RUNTIME_DIR, "rmx-torch.pid")
+LOCK_FILE = os.path.join(RUNTIME_DIR, "rmx-torch.lock")
 
 # From drivers/misc/mediatek/flashlight/flashlight.h
 # struct flashlight_user_arg { int type_id; int ct_id; int arg; } (1-based IDs)
@@ -34,58 +43,164 @@ def fl_ioctl(fd, cmd, arg_val):
     return struct.unpack("<iii", buf)[2]
 
 
-def read_state():
+def get_holder_pid():
     try:
-        with open(STATE_FILE, "r", encoding="utf-8") as f:
-            return f.read().strip() == "on"
-    except OSError:
-        return False
+        with open(PID_FILE, "r", encoding="utf-8") as f:
+            pid = int(f.read().strip())
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            cmd = f.read()
+        if b"rmx-torch" in cmd and b"_hold" in cmd:
+            return pid
+    except (OSError, ValueError):
+        pass
+    return None
 
 
-def write_state(is_on):
+def cleanup_pid_file(expected_pid=None):
     try:
-        with open(STATE_FILE, "w", encoding="utf-8") as f:
-            f.write("on\n" if is_on else "off\n")
-        os.chmod(STATE_FILE, 0o666)
-    except OSError:
+        if expected_pid is not None:
+            with open(PID_FILE, "r", encoding="utf-8") as f:
+                if int(f.read().strip()) != expected_pid:
+                    return
+        os.unlink(PID_FILE)
+    except (OSError, ValueError):
         pass
 
 
-def set_torch(enable, duty=DEFAULT_DUTY):
+def hold_torch(duty):
     duty = max(0, min(int(duty), MAX_TORCH_DUTY))
+    keep_running = True
+
+    def _stop(_signum, _frame):
+        nonlocal keep_running
+        keep_running = False
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+
     fd = os.open(DEV, os.O_RDWR)
+    my_pid = os.getpid()
     try:
         fl_ioctl(fd, FLASHLIGHTIOC_X_SET_DRIVER, 1)
-        if enable:
-            fl_ioctl(fd, FLASH_IOC_SET_TIME_OUT_TIME_MS, 0)
-            fl_ioctl(fd, FLASH_IOC_SET_DUTY, duty)
-            fl_ioctl(fd, FLASH_IOC_SET_ONOFF, 1)
-            write_state(True)
-            print(f"[rmx-torch] ON (duty={duty}/{MAX_TORCH_DUTY})")
-        else:
+        fl_ioctl(fd, FLASH_IOC_SET_TIME_OUT_TIME_MS, 0)
+        fl_ioctl(fd, FLASH_IOC_SET_DUTY, duty)
+        fl_ioctl(fd, FLASH_IOC_SET_ONOFF, 1)
+
+        tmp_pid = f"{PID_FILE}.{my_pid}"
+        with open(tmp_pid, "w", encoding="utf-8") as f:
+            f.write(f"{my_pid}\n")
+        os.replace(tmp_pid, PID_FILE)
+
+        while keep_running:
+            time.sleep(0.2)
+    finally:
+        try:
             fl_ioctl(fd, FLASH_IOC_SET_ONOFF, 0)
             fl_ioctl(fd, FLASHLIGHTIOC_X_SET_DRIVER, 0)
-            write_state(False)
-            print("[rmx-torch] OFF")
-    finally:
-        os.close(fd)
+        except OSError:
+            pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        cleanup_pid_file(my_pid)
+
+
+def turn_off():
+    pid = get_holder_pid()
+    if pid is not None:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            if get_holder_pid() != pid:
+                break
+            time.sleep(0.05)
+        if get_holder_pid() == pid:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        cleanup_pid_file(pid)
+    else:
+        cleanup_pid_file()
+        # Defensive hardware off in case LED was enabled externally
+        try:
+            fd = os.open(DEV, os.O_RDWR)
+            try:
+                fl_ioctl(fd, FLASHLIGHTIOC_X_SET_DRIVER, 1)
+                fl_ioctl(fd, FLASH_IOC_SET_ONOFF, 0)
+                fl_ioctl(fd, FLASHLIGHTIOC_X_SET_DRIVER, 0)
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
+    print("[rmx-torch] OFF")
+
+
+def turn_on(duty=DEFAULT_DUTY):
+    duty = max(0, min(int(duty), MAX_TORCH_DUTY))
+    if get_holder_pid() is not None:
+        turn_off()
+
+    proc = subprocess.Popen(
+        [sys.executable, os.path.abspath(__file__), "_hold", str(duty)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        close_fds=True,
+    )
+    deadline = time.monotonic() + 1.5
+    while time.monotonic() < deadline:
+        if get_holder_pid() == proc.pid:
+            print(f"[rmx-torch] ON (duty={duty}/{MAX_TORCH_DUTY}, pid={proc.pid})")
+            return 0
+        if proc.poll() is not None:
+            print(f"[rmx-torch] ERROR: holder exited early (rc={proc.returncode})", file=sys.stderr)
+            return 1
+        time.sleep(0.05)
+    print("[rmx-torch] ERROR: timed out waiting for torch holder", file=sys.stderr)
+    return 1
 
 
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else "toggle"
     duty = int(sys.argv[2]) if len(sys.argv) > 2 else DEFAULT_DUTY
-    if cmd == "on":
-        set_torch(True, duty)
-    elif cmd == "off":
-        set_torch(False)
-    elif cmd == "toggle":
-        set_torch(not read_state(), duty)
-    elif cmd == "status":
-        print("on" if read_state() else "off")
-    else:
-        print(f"Usage: {sys.argv[0]} [on [0-15]|off|toggle [0-15]|status]", file=sys.stderr)
-        return 1
-    return 0
+
+    if cmd == "_hold":
+        hold_torch(duty)
+        return 0
+
+    if cmd == "status":
+        print("on" if get_holder_pid() is not None else "off")
+        return 0
+
+    # Serialize on/off/toggle calls against rapid double-taps
+    lock_fd = os.open(LOCK_FILE, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        if cmd == "on":
+            return turn_on(duty)
+        elif cmd == "off":
+            turn_off()
+            return 0
+        elif cmd == "toggle":
+            if get_holder_pid() is not None:
+                turn_off()
+                return 0
+            return turn_on(duty)
+        else:
+            print(f"Usage: {sys.argv[0]} [on [0-15]|off|toggle [0-15]|status]", file=sys.stderr)
+            return 1
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
+        except OSError:
+            pass
 
 
 if __name__ == "__main__":

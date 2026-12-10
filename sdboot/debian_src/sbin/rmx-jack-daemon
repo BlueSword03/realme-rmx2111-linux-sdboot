@@ -20,7 +20,15 @@ import time
 INPUT_EVENT_FMT = "llHHi"
 INPUT_EVENT_SIZE = struct.calcsize(INPUT_EVENT_FMT)
 EV_SW = 0x05
-SW_HEADPHONE_INSERT = 0x02
+SW_HEADPHONE_INSERT = 0x02   # 3-pole headphone (MTK ACCDET HEADSET_NO_MIC)
+SW_MICROPHONE_INSERT = 0x04  # 4-pole headset w/ mic (MTK ACCDET HEADSET_MIC)
+SW_LINEOUT_INSERT = 0x06     # Line-out (MTK ACCDET LINE_OUT_DEVICE)
+JACK_SW_CODES = (SW_HEADPHONE_INSERT, SW_MICROPHONE_INSERT, SW_LINEOUT_INSERT)
+JACK_SW_MASK = (
+    (1 << SW_HEADPHONE_INSERT)
+    | (1 << SW_MICROPHONE_INSERT)
+    | (1 << SW_LINEOUT_INSERT)
+)
 EVIOCGSW_8 = 0x8008451B
 
 running = True
@@ -56,7 +64,7 @@ def read_jack_inserted(fd):
     buf = bytearray(8)
     fcntl.ioctl(fd, EVIOCGSW_8, buf)
     sw = int.from_bytes(buf, "little")
-    return bool(sw & (1 << SW_HEADPHONE_INSERT))
+    return bool(sw & JACK_SW_MASK)
 
 
 def find_builtin_audio_route(want_headphones):
@@ -104,13 +112,6 @@ def switch_audio_route(plugged_in):
                     timeout=5,
                     check=True,
                 )
-                subprocess.run(
-                    ["amixer", "-c", "0", "cset", "name=Headphone Plugged In", "1" if plugged_in else "0"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=3,
-                    check=False,
-                )
                 log(f"switched audio output -> {target} (dev={dev_id}, route={route_idx})")
                 return True
             except Exception as e:
@@ -154,14 +155,18 @@ def main():
                     data = os.read(fd, INPUT_EVENT_SIZE * 16)
                 except BlockingIOError:
                     continue
+                saw_jack_event = False
                 for off in range(0, len(data) - INPUT_EVENT_SIZE + 1, INPUT_EVENT_SIZE):
                     _, _, ev_type, ev_code, ev_val = struct.unpack_from(INPUT_EVENT_FMT, data, off)
-                    if ev_type == EV_SW and ev_code == SW_HEADPHONE_INSERT:
-                        plugged = bool(ev_val)
-                        if plugged != state:
-                            state = plugged
-                            log(f"jack event: {'plugged' if state else 'unplugged'}")
-                            switch_audio_route(state)
+                    if ev_type == EV_SW and ev_code in JACK_SW_CODES:
+                        log(f"raw EV_SW code={ev_code} val={ev_val}")
+                        saw_jack_event = True
+                if saw_jack_event:
+                    plugged = read_jack_inserted(fd)
+                    if plugged != state:
+                        state = plugged
+                        log(f"jack state changed: {'plugged' if state else 'unplugged'}")
+                        switch_audio_route(state)
     finally:
         try:
             os.close(fd)
