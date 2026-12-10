@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Torch
+Name[zh_CN]=手电筒
+Comment=Toggle rear flashlight LED on RMX2111
+Comment[zh_CN]=一键开关手机后置闪光灯
+Exec=/sbin/rmx-torch toggle
+Icon=torch-enabled-symbolic
+Terminal=false
+Categories=Utility;
+StartupNotify=false

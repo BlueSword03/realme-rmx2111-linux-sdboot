@@ -1,0 +1,2 @@
+# Allow video group (rmx) to control rear torch LED via /dev/flashlight
+KERNEL=="flashlight", GROUP="video", MODE="0660"

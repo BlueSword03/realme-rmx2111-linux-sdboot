@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""3.5mm headphone jack auto-switch daemon for RMX2111 (ACCDET -> PipeWire/ALSA).
+
+Monitors /dev/input/event* ("ACCDET") for EV_SW SW_HEADPHONE_INSERT events
+and switches the active PipeWire output route on "Built-in Audio" between
+Headphones and Internal Speaker automatically.
+"""
+import fcntl
+import glob
+import json
+import os
+import select
+import signal
+import struct
+import subprocess
+import sys
+import time
+
+# struct input_event on 64-bit Linux: timeval (16B) + type (H) + code (H) + value (i)
+INPUT_EVENT_FMT = "llHHi"
+INPUT_EVENT_SIZE = struct.calcsize(INPUT_EVENT_FMT)
+EV_SW = 0x05
+SW_HEADPHONE_INSERT = 0x02
+EVIOCGSW_8 = 0x8008451B
+
+running = True
+
+
+def log(msg):
+    sys.stdout.write(f"[rmx-jack] {msg}\n")
+    sys.stdout.flush()
+
+
+def handle_sig(signum, _frame):
+    global running
+    log(f"received signal {signum}, exiting")
+    running = False
+
+
+def find_accdet_evdev():
+    for name_path in sorted(glob.glob("/sys/class/input/event*/device/name")):
+        try:
+            with open(name_path, "r", encoding="utf-8") as f:
+                name = f.read().strip()
+            if name == "ACCDET":
+                ev = name_path.split("/")[4]
+                dev = f"/dev/input/{ev}"
+                if os.path.exists(dev):
+                    return dev
+        except Exception:
+            pass
+    return "/dev/input/event0"
+
+
+def read_jack_inserted(fd):
+    buf = bytearray(8)
+    fcntl.ioctl(fd, EVIOCGSW_8, buf)
+    sw = int.from_bytes(buf, "little")
+    return bool(sw & (1 << SW_HEADPHONE_INSERT))
+
+
+def find_builtin_audio_route(want_headphones):
+    """Query pw-dump for Built-in Audio device id and target route index."""
+    try:
+        out = subprocess.check_output(["pw-dump"], stderr=subprocess.DEVNULL, timeout=5)
+        objs = json.loads(out.decode("utf-8", errors="replace"))
+    except Exception as e:
+        log(f"pw-dump failed: {e}")
+        return None, None, None
+
+    for obj in objs:
+        if obj.get("type") != "PipeWire:Interface:Device":
+            continue
+        info = obj.get("info", {})
+        props = info.get("props", {})
+        if props.get("device.description") != "Built-in Audio" and props.get("api.alsa.card.name") != "mt6853-mt6359":
+            continue
+        dev_id = obj.get("id")
+        enum_routes = info.get("params", {}).get("EnumRoute", [])
+        target_key = "Headphones" if want_headphones else "Speaker"
+        for rt in enum_routes:
+            if rt.get("direction") != "Output":
+                continue
+            rname = str(rt.get("name", ""))
+            rdesc = str(rt.get("description", ""))
+            if target_key in rname or target_key in rdesc:
+                devs = rt.get("devices") or [0]
+                return dev_id, rt.get("index"), devs[0]
+    return None, None, None
+
+
+def switch_audio_route(plugged_in):
+    target = "Headphones" if plugged_in else "Speaker"
+    # Wait briefly if PipeWire is still initializing on boot
+    for attempt in range(10):
+        dev_id, route_idx, route_dev = find_builtin_audio_route(plugged_in)
+        if dev_id is not None and route_idx is not None:
+            param = f"{{ index = {route_idx}, device = {route_dev} }}"
+            try:
+                subprocess.run(
+                    ["pw-cli", "set-param", str(dev_id), "Route", param],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                    check=True,
+                )
+                subprocess.run(
+                    ["amixer", "-c", "0", "cset", "name=Headphone Plugged In", "1" if plugged_in else "0"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                    check=False,
+                )
+                log(f"switched audio output -> {target} (dev={dev_id}, route={route_idx})")
+                return True
+            except Exception as e:
+                log(f"pw-cli set-param failed: {e}")
+        if attempt < 9:
+            time.sleep(0.5)
+    log(f"WARN: could not switch audio output to {target}")
+    return False
+
+
+def main():
+    signal.signal(signal.SIGTERM, handle_sig)
+    signal.signal(signal.SIGINT, handle_sig)
+
+    dev = find_accdet_evdev()
+    try:
+        fd = os.open(dev, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError as e:
+        log(f"cannot open {dev}: {e}")
+        return 1
+
+    log(f"watching 3.5mm jack on {dev}")
+    try:
+        state = read_jack_inserted(fd)
+        log(f"initial jack state: {'plugged' if state else 'unplugged'}")
+        if state:
+            switch_audio_route(True)
+
+        poller = select.poll()
+        poller.register(fd, select.POLLIN)
+
+        while running:
+            try:
+                events = poller.poll(500)
+            except InterruptedError:
+                continue
+            for _efd, ev in events:
+                if not (ev & select.POLLIN):
+                    continue
+                try:
+                    data = os.read(fd, INPUT_EVENT_SIZE * 16)
+                except BlockingIOError:
+                    continue
+                for off in range(0, len(data) - INPUT_EVENT_SIZE + 1, INPUT_EVENT_SIZE):
+                    _, _, ev_type, ev_code, ev_val = struct.unpack_from(INPUT_EVENT_FMT, data, off)
+                    if ev_type == EV_SW and ev_code == SW_HEADPHONE_INSERT:
+                        plugged = bool(ev_val)
+                        if plugged != state:
+                            state = plugged
+                            log(f"jack event: {'plugged' if state else 'unplugged'}")
+                            switch_audio_route(state)
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        log("exited cleanly")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

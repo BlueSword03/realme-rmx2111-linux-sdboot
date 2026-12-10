@@ -138,6 +138,16 @@ if [ -x /sbin/rmx-bt-bridge ] && [ -c /dev/vhci ]; then
     echo "[debian-init] rmx-bt-bridge launched in background"
 fi
 
+if [ -x /sbin/rmx-haptics-bridge ] && [ -c /dev/uinput ] && [ -d /sys/class/leds/vibrator ]; then
+    /sbin/rmx-haptics-bridge >/tmp/rmx-haptics.log 2>&1 &
+    echo "[debian-init] rmx-haptics-bridge started"
+fi
+
+if [ -c /dev/flashlight ]; then
+    chgrp video /dev/flashlight 2>/dev/null || true
+    chmod 0660 /dev/flashlight 2>/dev/null || true
+fi
+
 if [ -x /lib/elogind/elogind ] && ! has_proc elogind-daemon; then
     /lib/elogind/elogind --daemon >/tmp/elogind.log 2>&1 || true
     sleep 0.3

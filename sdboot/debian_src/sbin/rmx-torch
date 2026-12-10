@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Rear LED Flashlight / Torch controller for RMX2111 (MT6360 via /dev/flashlight).
+
+Usage:
+  rmx-torch on [level]   # turn torch on (safe torch duty 0..15, default 5)
+  rmx-torch off          # turn torch off
+  rmx-torch toggle [lvl] # toggle torch state (used by Phosh Torch desktop icon)
+  rmx-torch status       # print current torch state
+"""
+import fcntl
+import os
+import struct
+import sys
+
+DEV = "/dev/flashlight"
+STATE_FILE = "/tmp/rmx-torch.state"
+
+# From drivers/misc/mediatek/flashlight/flashlight.h
+# struct flashlight_user_arg { int type_id; int ct_id; int arg; } (1-based IDs)
+FLASHLIGHTIOC_X_SET_DRIVER = 0xC004531E      # _IOWR('S', 30, int)
+FLASH_IOC_SET_TIME_OUT_TIME_MS = 0x80045364  # _IOR('S', 100, int)
+FLASH_IOC_SET_DUTY = 0x8004536E              # _IOR('S', 110, int)
+FLASH_IOC_SET_ONOFF = 0x80045373             # _IOR('S', 115, int)
+
+TYPE_ID = 1  # rear main flash (index 0)
+CT_ID = 1    # channel 0 (index 0)
+MAX_TORCH_DUTY = 15
+DEFAULT_DUTY = 5
+
+
+def fl_ioctl(fd, cmd, arg_val):
+    buf = bytearray(struct.pack("<iii", TYPE_ID, CT_ID, int(arg_val)))
+    fcntl.ioctl(fd, cmd, buf, True)
+    return struct.unpack("<iii", buf)[2]
+
+
+def read_state():
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            return f.read().strip() == "on"
+    except OSError:
+        return False
+
+
+def write_state(is_on):
+    try:
+        with open(STATE_FILE, "w", encoding="utf-8") as f:
+            f.write("on\n" if is_on else "off\n")
+        os.chmod(STATE_FILE, 0o666)
+    except OSError:
+        pass
+
+
+def set_torch(enable, duty=DEFAULT_DUTY):
+    duty = max(0, min(int(duty), MAX_TORCH_DUTY))
+    fd = os.open(DEV, os.O_RDWR)
+    try:
+        fl_ioctl(fd, FLASHLIGHTIOC_X_SET_DRIVER, 1)
+        if enable:
+            fl_ioctl(fd, FLASH_IOC_SET_TIME_OUT_TIME_MS, 0)
+            fl_ioctl(fd, FLASH_IOC_SET_DUTY, duty)
+            fl_ioctl(fd, FLASH_IOC_SET_ONOFF, 1)
+            write_state(True)
+            print(f"[rmx-torch] ON (duty={duty}/{MAX_TORCH_DUTY})")
+        else:
+            fl_ioctl(fd, FLASH_IOC_SET_ONOFF, 0)
+            fl_ioctl(fd, FLASHLIGHTIOC_X_SET_DRIVER, 0)
+            write_state(False)
+            print("[rmx-torch] OFF")
+    finally:
+        os.close(fd)
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "toggle"
+    duty = int(sys.argv[2]) if len(sys.argv) > 2 else DEFAULT_DUTY
+    if cmd == "on":
+        set_torch(True, duty)
+    elif cmd == "off":
+        set_torch(False)
+    elif cmd == "toggle":
+        set_torch(not read_state(), duty)
+    elif cmd == "status":
+        print("on" if read_state() else "off")
+    else:
+        print(f"Usage: {sys.argv[0]} [on [0-15]|off|toggle [0-15]|status]", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

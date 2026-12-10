@@ -145,7 +145,7 @@ overlay() {
     # Debian 专属 /init、firstboot 与 XFCE 桌面启停脚本
     install -m 0755 "$DSRC/init" "$RFS/init"
     install -m 0755 "$DSRC/sbin/debian-firstboot" "$RFS/sbin/debian-firstboot"
-    for f in start-xfce stop-xfce display-mode start-xorg start-wayland start-phosh fix-touch-abs rmx-brightness-daemon rmx-lowbatt-guard rmx-session-daemon rmx-bt-bridge rmx-rfkill-daemon reboot poweroff; do
+    for f in start-xfce stop-xfce display-mode start-xorg start-wayland start-phosh fix-touch-abs rmx-brightness-daemon rmx-lowbatt-guard rmx-session-daemon rmx-bt-bridge rmx-rfkill-daemon rmx-jack-daemon rmx-haptics-bridge rmx-torch reboot poweroff; do
         [[ -f "$DSRC/sbin/$f" ]] && install -m 0755 "$DSRC/sbin/$f" "$RFS/sbin/$f"
     done
     if [[ -x "$RFS/sbin/start-phosh" ]]; then
@@ -155,7 +155,7 @@ overlay() {
     if [[ -n "${DEFAULT_DISPLAY_MODE:-}" ]]; then
         printf '%s\n' "$DEFAULT_DISPLAY_MODE" > "$RFS/etc/display-mode"
     fi
-    for rule in 61-rmx2111-touch.rules 90-rmx-backlight.rules; do
+    for rule in 61-rmx2111-touch.rules 90-rmx-backlight.rules 91-rmx-vibrator.rules 92-rmx-flashlight.rules; do
         if [[ -f "$DSRC/etc/udev/rules.d/$rule" ]]; then
             mkdir -p "$RFS/etc/udev/rules.d"
             install -m 0644 "$DSRC/etc/udev/rules.d/$rule" "$RFS/etc/udev/rules.d/$rule"
@@ -187,6 +187,10 @@ overlay() {
         mkdir -p "$RFS/usr/share/alsa/ucm2/conf.d/mt6853-mt6359"
         install -m 0644 "$DSRC/usr/share/alsa/ucm2/conf.d/mt6853-mt6359/mt6853-mt6359.conf" "$RFS/usr/share/alsa/ucm2/conf.d/mt6853-mt6359/mt6853-mt6359.conf"
         install -m 0644 "$DSRC/usr/share/alsa/ucm2/conf.d/mt6853-mt6359/HiFi.conf" "$RFS/usr/share/alsa/ucm2/conf.d/mt6853-mt6359/HiFi.conf"
+    fi
+    if [[ -f "$DSRC/usr/share/applications/rmx-torch.desktop" ]]; then
+        mkdir -p "$RFS/usr/share/applications"
+        install -m 0644 "$DSRC/usr/share/applications/rmx-torch.desktop" "$RFS/usr/share/applications/rmx-torch.desktop"
     fi
     [[ -f "$REPO/gfx/x11-kms-bridge.c" ]] && install -m 0644 "$REPO/gfx/x11-kms-bridge.c" "$RFS/opt/kms/x11-kms-bridge.c"
 

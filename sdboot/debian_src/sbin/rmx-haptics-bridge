@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+"""Virtual uinput FF_RUMBLE vibrator bridge -> MTK /sys/class/leds/vibrator.
+
+Exposes a standard Linux force-feedback input device ("rmx-vibrator") via
+/dev/uinput so stock feedbackd automatically discovers and drives the real
+RMX2111 vibration motor for Phosh haptics, notifications, and alarms.
+"""
+import ctypes
+import fcntl
+import os
+import select
+import signal
+import struct
+import sys
+import time
+
+UINPUT_DEV = "/dev/uinput"
+VIBRA_DIR = "/sys/class/leds/vibrator"
+
+# Linux input / uinput constants (arm64)
+EV_SYN = 0x00
+EV_FF = 0x15
+EV_UINPUT = 0x0101
+
+UI_FF_UPLOAD = 1
+UI_FF_ERASE = 2
+
+FF_RUMBLE = 0x50
+FF_PERIODIC = 0x51
+
+UI_DEV_CREATE = 0x5501
+UI_DEV_DESTROY = 0x5502
+UI_SET_EVBIT = 0x40045564
+UI_SET_FFBIT = 0x4004556B
+UI_BEGIN_FF_UPLOAD = 0xC06855C8
+UI_END_FF_UPLOAD = 0x406855C9
+UI_BEGIN_FF_ERASE = 0xC00C55CA
+UI_END_FF_ERASE = 0x400C55CB
+
+INPUT_EVENT_FMT = "llHHi"
+INPUT_EVENT_SIZE = struct.calcsize(INPUT_EVENT_FMT)
+
+BUS_VIRTUAL = 0x06
+
+
+class InputId(ctypes.Structure):
+    _fields_ = [
+        ("bustype", ctypes.c_uint16),
+        ("vendor", ctypes.c_uint16),
+        ("product", ctypes.c_uint16),
+        ("version", ctypes.c_uint16),
+    ]
+
+
+class UinputUserDev(ctypes.Structure):
+    _fields_ = [
+        ("name", ctypes.c_char * 80),
+        ("id", InputId),
+        ("ff_effects_max", ctypes.c_uint32),
+        ("absmax", ctypes.c_int32 * 64),
+        ("absmin", ctypes.c_int32 * 64),
+        ("absfuzz", ctypes.c_int32 * 64),
+        ("absflat", ctypes.c_int32 * 64),
+    ]
+
+
+class FfReplay(ctypes.Structure):
+    _fields_ = [("length", ctypes.c_uint16), ("delay", ctypes.c_uint16)]
+
+
+class FfTrigger(ctypes.Structure):
+    _fields_ = [("button", ctypes.c_uint16), ("interval", ctypes.c_uint16)]
+
+
+class FfRumbleEffect(ctypes.Structure):
+    _fields_ = [("strong_magnitude", ctypes.c_uint16), ("weak_magnitude", ctypes.c_uint16)]
+
+
+class FfEffectUnion(ctypes.Union):
+    _fields_ = [
+        ("rumble", FfRumbleEffect),
+        ("raw", ctypes.c_uint64 * 4),
+    ]
+
+
+class FfEffect(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_uint16),
+        ("id", ctypes.c_int16),
+        ("direction", ctypes.c_uint16),
+        ("trigger", FfTrigger),
+        ("replay", FfReplay),
+        ("u", FfEffectUnion),
+    ]
+
+
+class UinputFfUpload(ctypes.Structure):
+    _fields_ = [
+        ("request_id", ctypes.c_uint32),
+        ("retval", ctypes.c_int32),
+        ("effect", FfEffect),
+        ("old", FfEffect),
+    ]
+
+
+class UinputFfErase(ctypes.Structure):
+    _fields_ = [
+        ("request_id", ctypes.c_uint32),
+        ("retval", ctypes.c_int32),
+        ("effect_id", ctypes.c_uint32),
+    ]
+
+
+running = True
+
+
+def log(msg):
+    sys.stdout.write(f"[rmx-haptics] {msg}\n")
+    sys.stdout.flush()
+
+
+def handle_sig(signum, _frame):
+    global running
+    log(f"received signal {signum}, exiting")
+    running = False
+
+
+def write_sysfs(name, val):
+    try:
+        with open(os.path.join(VIBRA_DIR, name), "w", encoding="utf-8") as f:
+            f.write(str(val))
+    except OSError as e:
+        log(f"sysfs write {name}={val} failed: {e}")
+
+
+def trigger_motor(duration_ms):
+    dur = max(15, min(int(duration_ms), 5000))
+    write_sysfs("duration", dur)
+    write_sysfs("activate", 1)
+
+
+def stop_motor():
+    write_sysfs("activate", 0)
+
+
+def main():
+    signal.signal(signal.SIGTERM, handle_sig)
+    signal.signal(signal.SIGINT, handle_sig)
+
+    if not os.path.exists(UINPUT_DEV) or not os.path.isdir(VIBRA_DIR):
+        log(f"ERROR: missing {UINPUT_DEV} or {VIBRA_DIR}")
+        return 1
+
+    # Sanity check struct sizes against Linux arm64 ioctl numbers
+    assert ctypes.sizeof(UinputFfUpload) == 0x68, f"upload size={ctypes.sizeof(UinputFfUpload)}"
+    assert ctypes.sizeof(UinputFfErase) == 0x0C, f"erase size={ctypes.sizeof(UinputFfErase)}"
+
+    fd = os.open(UINPUT_DEV, os.O_RDWR | os.O_NONBLOCK)
+    effects = {}
+    try:
+        fcntl.ioctl(fd, UI_SET_EVBIT, EV_FF)
+        fcntl.ioctl(fd, UI_SET_FFBIT, FF_RUMBLE)
+        fcntl.ioctl(fd, UI_SET_FFBIT, FF_PERIODIC)
+
+        udev = UinputUserDev()
+        udev.name = b"rmx-vibrator"
+        udev.id.bustype = BUS_VIRTUAL
+        udev.id.vendor = 0x1D6B
+        udev.id.product = 0x2111
+        udev.id.version = 1
+        udev.ff_effects_max = 16
+
+        os.write(fd, bytes(udev))
+        fcntl.ioctl(fd, UI_DEV_CREATE)
+        log("created uinput FF_RUMBLE device 'rmx-vibrator' -> /sys/class/leds/vibrator")
+
+        poller = select.poll()
+        poller.register(fd, select.POLLIN)
+
+        while running:
+            try:
+                events = poller.poll(500)
+            except InterruptedError:
+                continue
+            for _efd, ev in events:
+                if not (ev & select.POLLIN):
+                    continue
+                try:
+                    data = os.read(fd, INPUT_EVENT_SIZE * 16)
+                except BlockingIOError:
+                    continue
+                for off in range(0, len(data) - INPUT_EVENT_SIZE + 1, INPUT_EVENT_SIZE):
+                    _, _, ev_type, ev_code, ev_val = struct.unpack_from(INPUT_EVENT_FMT, data, off)
+                    if ev_type == EV_UINPUT and ev_code == UI_FF_UPLOAD:
+                        up = UinputFfUpload()
+                        up.request_id = ev_val
+                        fcntl.ioctl(fd, UI_BEGIN_FF_UPLOAD, up)
+                        eff_id = up.effect.id
+                        length = up.effect.replay.length or 50
+                        effects[eff_id] = length
+                        up.retval = 0
+                        fcntl.ioctl(fd, UI_END_FF_UPLOAD, up)
+                    elif ev_type == EV_UINPUT and ev_code == UI_FF_ERASE:
+                        er = UinputFfErase()
+                        er.request_id = ev_val
+                        fcntl.ioctl(fd, UI_BEGIN_FF_ERASE, er)
+                        effects.pop(er.effect_id, None)
+                        er.retval = 0
+                        fcntl.ioctl(fd, UI_END_FF_ERASE, er)
+                    elif ev_type == EV_FF:
+                        if ev_val > 0:
+                            dur = effects.get(ev_code, 50)
+                            trigger_motor(dur)
+                        else:
+                            stop_motor()
+    finally:
+        stop_motor()
+        try:
+            fcntl.ioctl(fd, UI_DEV_DESTROY)
+        except OSError:
+            pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        log("exited cleanly")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,4 @@
+# Tag virtual rmx-vibrator (uinput FF_RUMBLE -> /sys/class/leds/vibrator) for feedbackd
+ACTION=="remove", GOTO="rmx_vibra_end"
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="rmx-vibrator", GROUP="input", MODE="0660", ENV{ID_INPUT}="1", ENV{FEEDBACKD_TYPE}="vibra"
+LABEL="rmx_vibra_end"
