@@ -1,0 +1,19 @@
+// RMX2111 Boot-Switch（Android 侧）— Gradle 根设置
+pluginManagement {
+    repositories {
+        google()
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+
+dependencyResolutionManagement {
+    repositoriesMode = RepositoriesMode.FAIL_ON_PROJECT_REPOS
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+
+rootProject.name = "BootSwitch"
+include(":app")

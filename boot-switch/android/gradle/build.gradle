@@ -1,0 +1,7 @@
+// RMX2111 Boot-Switch（Android 侧）— Gradle 根构建脚本
+//
+// AGP 9.3.0 需要 Gradle >= 9.3（实测 Gradle 9.5.0 可用）。
+// JDK 需 >= 11（实测 JDK 25 可用）。
+plugins {
+    id 'com.android.application' version '9.3.0' apply false
+}

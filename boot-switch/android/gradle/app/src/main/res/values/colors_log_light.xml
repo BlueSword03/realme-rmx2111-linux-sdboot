@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bs_log_bg">@color/bs_log_bg_light</color>
+    <color name="bs_log_text">#1F2328</color>
+    <color name="bs_log_accent">#1A7F37</color>
+</resources>

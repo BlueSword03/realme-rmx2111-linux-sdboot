@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 统计信息行：左 label 右 value（等宽 mono 值） -->
+    <style name="TextAppearance.BS.StatLabel" parent="TextAppearance.Material3.BodySmall">
+        <item name="android:textColor">?attr/colorOnSurfaceVariant</item>
+    </style>
+    <style name="TextAppearance.BS.StatValue" parent="TextAppearance.Material3.TitleMedium">
+        <item name="android:fontFamily">monospace</item>
+        <item name="android:textColor">?attr/colorOnSurface</item>
+    </style>
+    <!-- 状态胶囊里的主标题 -->
+    <style name="TextAppearance.BS.BadgeTitle" parent="TextAppearance.Material3.TitleMedium">
+        <item name="android:textStyle">bold</item>
+    </style>
+    <style name="TextAppearance.BS.BadgeSub" parent="TextAppearance.Material3.BodySmall" />
+</resources>

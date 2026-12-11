@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- MD3 动态取色不可用时的回退品牌色（取旧版 UI 的绿 / 蓝） -->
+    <color name="bs_seed_green">#238636</color>
+    <color name="bs_seed_blue">#1F6FEB</color>
+    <color name="bs_log_bg_light">#F6F8FA</color>
+    <color name="bs_log_bg_dark">#0B0F14</color>
+</resources>

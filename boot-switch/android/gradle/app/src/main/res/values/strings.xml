@@ -1,0 +1,85 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">双系统切换</string>
+    <string name="tile_label">切换 Linux 系统</string>
+
+    <!-- 主界面 -->
+    <string name="title">双系统切换</string>
+    <string name="subtitle">Android 与其他系统共存 · 仅切换 32 MiB boot 分区</string>
+
+    <!-- 状态徽章 -->
+    <string name="badge_checking">正在读取 boot 分区状态…</string>
+    <string name="badge_sub_checking">正以超级用户权限读取 boot 分区与镜像状态</string>
+    <string name="badge_sub_android">备用系统镜像已校验，可一键刷入</string>
+    <string name="badge_sub_linux">boot 分区已写入备用系统，重启即生效</string>
+    <string name="badge_sub_custom">boot 分区与本工具镜像不匹配</string>
+    <string name="badge_sub_error">请授予超级用户权限并重新部署</string>
+    <string name="badge_android">当前 Boot：Android · 可切换至备用系统</string>
+    <string name="badge_linux">已写入备用系统 · 重启即进入</string>
+    <string name="badge_custom">当前 Boot：自定义内核 · 建议先备份</string>
+    <string name="badge_error">超级用户 / 脚本检查失败</string>
+    <string name="badge_error_hint">请授予本应用超级用户权限，并确认已运行 deploy-android.sh</string>
+
+    <!-- 概览标题 -->
+    <string name="section_overview">状态概览</string>
+    <string name="section_actions">操作</string>
+    <string name="section_log">执行日志</string>
+
+    <!-- 信息行 -->
+    <string name="label_boot_part">Boot 分区</string>
+    <string name="label_current_sha">当前 Boot SHA256</string>
+    <string name="label_linux_img">备用系统镜像</string>
+    <string name="label_android_img">Android 备份镜像</string>
+    <string name="label_sd">SD 卡与 rootfs</string>
+    <string name="placeholder">检查中…</string>
+    <string name="img_ok">SHA256 校验通过</string>
+    <string name="img_ok_short">校验通过</string>
+    <string name="boot_bytes_short">32 MiB</string>
+    <string name="img_missing">未部署</string>
+    <string name="img_invalid">校验异常</string>
+
+    <!-- 按钮 -->
+    <string name="btn_switch_linux">重启切换到备用系统</string>
+    <string name="btn_refresh">刷新并校验</string>
+    <string name="btn_backup">备份 Android Boot</string>
+    <string name="btn_flash_only">仅刷写备用系统</string>
+    <string name="btn_restore_android">写回 Android Boot</string>
+
+    <!-- 对话框 -->
+    <string name="dlg_cancel">取消</string>
+    <string name="dlg_confirm">确定执行</string>
+    <string name="dlg_ok">知道了</string>
+    <string name="dlg_open_app">打开主界面</string>
+    <string name="dlg_flash_reboot">刷入并重启</string>
+    <string name="dlg_switch_title">切换到备用系统</string>
+    <string name="dlg_switch_msg">即将校验并把 32 MiB 备用系统 Boot 镜像写入 boot 分区，回读 SHA256 校验通过后自动重启进入备用系统。\n\n确定继续吗？</string>
+    <string name="dlg_to_android_title">写回 Android Boot</string>
+    <string name="dlg_to_android_msg">将备份的 boot_android.img 写回 boot 分区并回读校验，不自动重启。\n\n确定继续吗？</string>
+    <string name="dlg_backup_title">备份当前 Android Boot</string>
+    <string name="dlg_backup_msg">将当前手机 boot 分区完整导出到 /data/local/boot-switch/boot_android.img 并更新 SHA256SUMS。\n（刷入新的 Android 内核后建议重新备份一次）</string>
+    <string name="dlg_flash_only_title">仅刷写备用系统（不重启）</string>
+    <string name="dlg_flash_only_msg">写入备用系统 Boot 镜像并回读校验，但不自动重启，留待你手动重启或测试回滚。</string>
+    <string name="dlg_fail_title">操作失败（未重启）</string>
+    <string name="dlg_fail_msg">退出码：%1$d\n请查看下方执行日志。</string>
+    <string name="dlg_tile_title">切换到备用系统</string>
+    <string name="dlg_tile_msg">将校验并把 32 MiB 备用系统 Boot 镜像写入 boot 分区，回读 SHA256 验证通过后自动重启进入备用系统。</string>
+    <string name="dlg_need_root_msg">需要超级用户权限：请在设备的 Root 管理器中授权「双系统切换」后再试。</string>
+
+    <!-- 磁贴 -->
+    <string name="tile_sub_deployed">待重启</string>
+    <string name="tile_sub_ready">镜像就绪</string>
+    <string name="tile_sub_not_ready">镜像未就绪</string>
+    <string name="tile_sub_need_root">需 Root / 部署</string>
+    <string name="tile_sub_flashing">刷写中…</string>
+    <string name="tile_sub_rebooting">重启中…</string>
+    <string name="tile_toast_flashing">正在校验并刷入备用系统，请勿断电…</string>
+    <string name="tile_toast_failed">切换失败（未重启）：%1$s</string>
+
+    <!-- 日志系统消息 -->
+    <string name="log_no_output">（无输出）</string>
+    <string name="log_exit_code">==> exitCode=%1$d</string>
+    <string name="log_status_ok">[ok] current_boot=%1$s · other_img=%2$s · sd=%3$s/%4$s</string>
+    <string name="log_operation_failed">操作失败：%1$s</string>
+    <string name="sd_present">有卡</string>
+    <string name="sd_absent">无卡</string>
+</resources>

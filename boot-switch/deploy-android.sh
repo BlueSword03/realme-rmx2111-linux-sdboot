@@ -36,8 +36,17 @@ fi
 
 if [[ ! -f "$APK" ]]; then
     [[ -f "$SCRIPT_DIR/android/build-apk.sh" ]] || die "Missing BootSwitch-rmx2111.apk"
-    say "APK missing, running android/build-apk.sh..."
-    bash "$SCRIPT_DIR/android/build-apk.sh"
+    say "APK missing, running android/build-apk.sh (Gradle, 首次需联网拉依赖)..."
+    if ! bash "$SCRIPT_DIR/android/build-apk.sh"; then
+        cat >&2 <<'BUILDHELP'
+  ✗ APK 构建失败。可任选其一：
+    1) 在有 Gradle（>= 9.3）+ JDK 11+ + Android SDK 的机器上执行
+       bash android/build-apk.sh
+    2) 直接使用发布包 rmx2111-boot-switch-v*.tar.gz 里已编译好的
+       android/BootSwitch-rmx2111.apk
+BUILDHELP
+        exit 1
+    fi
 fi
 
 say "Checking adb & Magisk root"

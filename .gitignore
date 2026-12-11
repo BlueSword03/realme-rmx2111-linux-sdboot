@@ -56,3 +56,7 @@ _xfer/
 
 # ---- 双系统切换构建产物（镜像/APK/打包产物，不入库）----
 boot-switch/build/
+boot-switch/android/gradle/.gradle/
+boot-switch/android/gradle/app/build/
+boot-switch/android/gradle/build/
+boot-switch/android/gradle/local.properties

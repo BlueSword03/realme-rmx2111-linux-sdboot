@@ -1,0 +1,54 @@
+// RMX2111 Boot-Switch — 应用模块（Material Design 3）
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'dev.rmx2111.bootswitch'
+    compileSdk 37
+
+    defaultConfig {
+        applicationId 'dev.rmx2111.bootswitch'
+        minSdk 29
+        targetSdk 33
+        versionCode 2
+        versionName '2.0-md3'
+    }
+
+    // 签名：优先使用 build-apk.sh 传入的 keystore（与历史版本保持同一证书，可覆盖安装）
+    signingConfigs {
+        release {
+            def ks = findProperty('bsKeyStore') ?: System.getenv('BS_KEYSTORE')
+            if (ks) {
+                storeFile file(ks)
+                storePassword findProperty('bsStorePassword') ?: 'android'
+                keyAlias findProperty('bsKeyAlias') ?: 'bootswitch'
+                keyPassword findProperty('bsKeyPassword') ?: 'android'
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            shrinkResources false
+            if (signingConfigs.release.storeFile != null) {
+                signingConfig signingConfigs.release
+            }
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_11
+        targetCompatibility JavaVersion.VERSION_11
+    }
+
+    lint {
+        abortOnError false
+    }
+}
+
+dependencies {
+    // 官方 Material Design 3 组件库（含 DynamicColors / MaterialCardView / MaterialButton / MaterialAlertDialog 等）
+    implementation 'com.google.android.material:material:1.12.0'
+}

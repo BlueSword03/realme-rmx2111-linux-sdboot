@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 深色模式：卡片容器为 surfaceContainer，日志区用更暗的自定义色 -->
+    <color name="bs_log_bg">@color/bs_log_bg_dark</color>
+    <color name="bs_log_text">#A8D8FF</color>
+    <color name="bs_log_accent">#7EE787</color>
+</resources>

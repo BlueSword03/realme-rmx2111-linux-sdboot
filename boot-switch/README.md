@@ -28,9 +28,29 @@
 ```bash
 cd /home/bluesword/Projects/Realme_V5/linux_port-sdboot/boot-switch
 bash prepare-images.sh          # 生成 build/images/{boot_android.img,boot_linux.img,SHA256SUMS}
-bash android/build-apk.sh       # 编译并签名 build/BootSwitch-rmx2111.apk
+bash android/build-apk.sh       # Gradle 构建并签名 build/BootSwitch-rmx2111.apk
 bash deploy-linux.sh --bundle   # 生成 build/linux-boot-switch-bundle.tar.gz
 ```
+
+> **Android 侧构建说明（v2.0-md3 起）**
+> - UI 采用官方 **Material Design 3**（`com.google.android.material:material:1.12.0`）：
+>   跟随系统深浅色，Android 12+ 支持从壁纸动态取色（Material You），否则回退品牌蓝；
+>   状态胶囊 / 卡片 / 胶囊按钮 / MaterialAlertDialog 全部使用 MD3 颜色角色。
+> - 工程位于 [android/gradle/](android/gradle/)，AGP 9.3.0 + Gradle ≥ 9.3（实测 9.5.0）+ JDK ≥ 11 + compileSdk 37。
+> - `build-apk.sh` 会自动探测 Gradle（`GRADLE_BIN` → PATH → `~/.gradle/wrapper/dists`），
+>   首次构建需要联网拉取 Material / AndroidX 依赖（约 150 MB，之后走本地缓存）；
+>   APK 体积由 25 KB 增至约 10 MB（自带 Android appcompat/material 资源）。
+> - 仍使用 `build/bootswitch-debug.keystore` 同一证书签名，`adb install -r` 可直接覆盖旧版。
+
+Android 端实机截图（v2.0-md3，RMX2111 / Android 13）：
+
+| 浅色 | 深色 | 确认对话框 | 快捷磁贴 |
+|---|---|---|---|
+| ![light](docs/screenshots/android-md3-light.png) | ![dark](docs/screenshots/android-md3-dark.png) | ![dialog](docs/screenshots/android-md3-dialog.png) | ![tile](docs/screenshots/android-md3-qs-tile.png) |
+
+> UI 文案只描述「Android / 备用系统镜像 / boot 分区」这类通用角色，不写死发行版名（Debian、Phosh）或
+> Root 实现（Magisk）。换成 Alpine、postmarketOS、Ubuntu Touch 或别的 Root 方案时，界面无需改动；
+> 具体发行版名只出现在执行日志里脚本自己的输出中。
 
 ### 2. 部署到 Android 侧（手机在 Android 系统并连上 `adb`）
 

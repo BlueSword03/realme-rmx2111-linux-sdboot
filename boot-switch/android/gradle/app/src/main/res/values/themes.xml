@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+
+    <!-- ===== 应用主题：MD3，跟随系统深浅色 ===== -->
+    <style name="Theme.BootSwitch" parent="Theme.Material3.DayNight.NoActionBar">
+        <!-- 动态取色不可用时，以品牌蓝作为种子色生成整套 MD3 色板 -->
+        <item name="colorPrimary">@color/bs_seed_blue</item>
+        <!-- 顶部大标题直接作为页面首行，不需要 ActionBar / Toolbar 的窗口占位 -->
+        <item name="android:windowContentOverlay">@null</item>
+        <!-- 状态栏 / 导航栏的底色与图标明暗由 SystemBars 统一处理 -->
+    </style>
+
+    <!-- ===== 文字：统一使用 MD3 排版层级 ===== -->
+    <style name="TextAppearance.BS.HeadlineSmall" parent="TextAppearance.Material3.HeadlineSmall" />
+    <style name="TextAppearance.BS.BodyMedium" parent="TextAppearance.Material3.BodyMedium" />
+    <style name="TextAppearance.BS.LabelLarge" parent="TextAppearance.Material3.LabelLarge" />
+    <style name="TextAppearance.BS.LabelMedium" parent="TextAppearance.Material3.LabelMedium" />
+    <style name="TextAppearance.BS.LabelSmall" parent="TextAppearance.Material3.LabelSmall" />
+
+    <!-- ===== 卡片 ===== -->
+    <style name="Widget.BS.Card.Outlined" parent="Widget.Material3.CardView.Outlined">
+        <item name="cardCornerRadius">16dp</item>
+        <item name="cardElevation">0dp</item>
+        <item name="strokeWidth">1dp</item>
+    </style>
+
+    <style name="Widget.BS.Card.Filled" parent="Widget.Material3.CardView.Filled">
+        <item name="cardCornerRadius">16dp</item>
+        <item name="cardElevation">0dp</item>
+    </style>
+
+    <!-- ===== 按钮（统一胶囊形状、内嵌零 -> 视觉高度 = 最小高度） ===== -->
+    <style name="Widget.BS.Button.Filled" parent="Widget.Material3.Button">
+        <item name="android:minHeight">56dp</item>
+        <item name="android:insetTop">0dp</item>
+        <item name="android:insetBottom">0dp</item>
+        <item name="shapeAppearanceOverlay">@style/ShapeAppearanceOverlay.BS.Full</item>
+    </style>
+
+    <style name="Widget.BS.Button.Tonal" parent="Widget.Material3.Button.TonalButton">
+        <item name="android:minHeight">56dp</item>
+        <item name="android:insetTop">0dp</item>
+        <item name="android:insetBottom">0dp</item>
+        <item name="shapeAppearanceOverlay">@style/ShapeAppearanceOverlay.BS.Full</item>
+    </style>
+
+    <style name="Widget.BS.Button.Outlined" parent="Widget.Material3.Button.OutlinedButton">
+        <item name="android:minHeight">56dp</item>
+        <item name="android:insetTop">0dp</item>
+        <item name="android:insetBottom">0dp</item>
+        <item name="shapeAppearanceOverlay">@style/ShapeAppearanceOverlay.BS.Full</item>
+    </style>
+
+
+    <!-- ===== 形状：完全圆角（胶囊） ===== -->
+    <style name="ShapeAppearanceOverlay.BS.Full" parent="">
+        <item name="cornerFamily">rounded</item>
+        <item name="cornerSize">50%</item>
+    </style>
+
+</resources>
