@@ -4,6 +4,9 @@
 > 系统：SD 卡上的 **Debian 12 bookworm arm64 + Phosh 0.24 / phoc 0.24（wlroots 0.15）**
 > 内核：`4.14.186-by-sanba-coolapk@sanba #12`（MediaTek kbase，Job Manager 模式）
 > 验收日期：**2026-12-13**，全部数据为真机实测，未做任何推测填充。
+> Mesa：已从 Debian 12 自带 **22.3.6 升级到 bookworm-backports 25.0.7**
+> （修掉 zink 的 Wayland EGL window surface 空指针段错误，详见
+> [`mesa/README.md`](mesa/README.md)）。
 
 本文回答三件事：**怎么拉取、怎么编译、怎么安装并测试**，以及本轮**哪些通过、
 哪些被什么卡住**。
@@ -20,14 +23,17 @@
 | ION dma-buf 导出/导入零拷贝 | ✅ | 导出 fd → `/dmabuf:`；import 回第二块内存后 `memset` 别名可见（`5a 5a 5a 5a`）|
 | MTK ION 版 `vulkan-wsi-layer` 编译安装 | ✅ | 手机原生 cmake+ninja 构建，`libVkLayer_window_system_integration.so` 355 640 B |
 | `VK_KHR_wayland_surface` / `VK_KHR_swapchain` 暴露 | ✅ | `wayland_surface rev 6` / `swapchain rev 70` |
-| `vkcube-wayland` 上屏 | ❌ **阻塞** | `demo_create_surface` 断言失败；`vkCreateWaylandSurfaceKHR = -1` |
-| `glmark2-es2-wayland` 上屏 | ❌ **阻塞** | SIGSEGV；根因同上（无 `zwp_linux_dmabuf_v1`）|
-| **Zink 3D 上屏（`wl_shm` 路径）** | ✅ | `GL_RENDERER=zink (Mali-G57)`，1080×2400 实测 **64–83 FPS**，截图见 `test/` |
+| **Mesa 升级到 bookworm-backports 25.0.7** | ✅ | `libc6` 未动（仍 2.36），`libdrm2` 2.4.114→2.4.123，16 包升级 0 删除 |
+| **Wayland EGL window surface 段错误** | ✅ **已修** | 升级前 `eglMakeCurrent` SIGSEGV(139) → 升级后 `swap OK, GL_ERROR=0x0` |
+| **`glmark2-es2-wayland`** | ✅ **不再崩溃** | 升级前 exit 139 → 升级后 exit 0，`zink Vulkan 1.3(Mali-G57)` 窗口 1080×2184 |
+| `vkcube-wayland` 上屏 | ❌ 仍阻塞 | `demo_create_surface` 断言失败；`vkCreateWaylandSurfaceKHR = -1`（缺 `zwp_linux_dmabuf_v1`）|
+| **Zink 3D 上屏（`wl_shm` 路径）** | ✅ | `GL_RENDERER=zink Vulkan 1.3(Mali-G57)`，1080×2400 实测 **21–26 FPS**（回读受限）|
 | `dmesg` GPU/ION 异常 | ✅ 干净 | `import ion handle failed`=0、`GPU fault`=0、`panic`=0、`Oops`=0 |
 | 桌面可用性 | ✅ | 全程 `phoc` 未重启，`grim` 截图正常 |
 
-**一句话结论**：底层 Vulkan + ION 零拷贝 + 屏幕 3D 渲染链路**已经真机跑通**；
-但**原生 `VK_KHR_wayland_surface` 上屏被两个环境前提卡死**——
+**一句话结论**：底层 Vulkan + ION 零拷贝 + 屏幕 3D 渲染链路**已经真机跑通**，
+并且 **Mesa 22.3.6 的 `zink_dri.so` window surface 段错误已由 backports Mesa 25.0.7
+彻底修掉**；原生 `VK_KHR_wayland_surface` 上屏仍被两个环境前提卡住——
 ① 当前 `phoc` 是 `WLR_RENDERER=pixman`，没有 `zwp_linux_dmabuf_v1`；
 ② 内核 `mtk_drm` 未声明 `DRIVER_RENDER`，没有 `/dev/dri/renderD128`。
 这两条都属于 **Phase 2** 的范围，本轮按要求**没有**去改运行中的 `phoc`。
@@ -40,6 +46,9 @@
 gpu/
 ├── README.md                      本文件（拉取 / 编译 / 安装 / 验收 / 阻塞点）
 ├── install.sh                     一键安装（udev + 层 + ICD + zink-env）
+├── mesa/
+│   ├── README.md                  **Mesa 22.3.6 → 25.0.7 升级记录与实测对比**
+│   └── build-mesa-zink.sh         隔离前缀（/opt/mesa-zink）源码编译脚本（路线 B）
 ├── rmx_zink_layer/
 │   ├── rmx_zink_layer.c           兼容层源码（线程安全版）
 │   ├── VkLayer_rmx_zink.json      隐式层 manifest（绝对路径 /usr/local/lib）
@@ -94,7 +103,38 @@ sudo install -m0644 gpu/config/icd/malisx2_icd.json \
         /usr/local/share/vulkan/icd.d/malisx2_icd.json
 ```
 
-### 2.2 `rmx_zink_layer`
+### 2.2 Mesa（≥ 24.0，必须）
+
+Debian 12 自带的 Mesa **22.3.6** 的 zink 在 Wayland EGL window surface 上会
+`eglMakeCurrent` 空指针 SIGSEGV。推荐直接用 `bookworm-backports` 的 **25.0.7**：
+
+```bash
+echo "deb https://mirrors.tuna.tsinghua.edu.cn/debian/ bookworm-backports main contrib non-free non-free-firmware" \
+  > /etc/apt/sources.list.d/bookworm-backports.list
+apt-get update
+
+# 先留 22.3.6 回退包
+mkdir -p /root/mesa-rollback && cd /root/mesa-rollback
+apt-get download libgl1-mesa-dri=22.3.6-1+deb12u2 libegl-mesa0=22.3.6-1+deb12u2 \
+  libgbm1=22.3.6-1+deb12u2 libglx-mesa0=22.3.6-1+deb12u2 \
+  libglapi-mesa=22.3.6-1+deb12u2 mesa-vulkan-drivers=22.3.6-1+deb12u2 libdrm2=2.4.114-1+b1
+
+# 安装（libc6 不动）
+DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+  -t bookworm-backports libgl1-mesa-dri libegl-mesa0 libgbm1 libglx-mesa0 \
+  mesa-libgallium libdrm2 libdrm-common libdrm-amdgpu1
+```
+
+不想动系统包时，可编译到隔离前缀 `/opt/mesa-zink`（Mesa 24.3.4 实测可用）：
+
+```bash
+sh gpu/mesa/build-mesa-zink.sh      # 源码/构建都在 /tmp（tmpfs），产物 21 MiB
+RMX_MESA_PREFIX=/opt/mesa-zink . /usr/local/share/rmx-gpu/zink-env.sh
+```
+
+完整的版本对比、依赖链、回退方式和实测数据见 [`mesa/README.md`](mesa/README.md)。
+
+### 2.3 `rmx_zink_layer`
 
 ```bash
 cd gpu/rmx_zink_layer
@@ -102,7 +142,11 @@ sh build.sh                      # 本机编译
 # 或宿主机交叉：CROSS_COMPILE=aarch64-linux-gnu- sh build.sh
 ```
 
-### 2.3 MTK ION 版 `vulkan-wsi-layer`
+> Mesa 25.0.7 下本层**无需改动**：4 个补名扩展仍必须补（malisx2 仍不枚举），
+> ION 导出/导入与 `OPAQUE_FD→DMA_BUF` 映射仍生效。详见
+> [`mesa/README.md` 第 5 节](mesa/README.md#5-rmx_zink_layer-是否需要适配)。
+
+### 2.4 MTK ION 版 `vulkan-wsi-layer`
 
 ```bash
 # 手机端依赖
@@ -224,8 +268,10 @@ aliasing (zero-copy) = YES
 
 ### 4.4 Zink 3D 屏幕上屏（`test/gpu_3d_onscreen.c`）
 
-真正的 3D 画面，600 帧带光照旋转立方体，`glReadPixels` → `wl_shm` →
-`xdg_toplevel` 提交给**正在运行的 Phosh**：
+真正的 3D 画面，带光照旋转立方体，`glReadPixels` → `wl_shm` →
+`xdg_toplevel` 提交给**正在运行的 Phosh**。
+
+**Mesa 22.3.6（升级前基线，2026-12-13 上午）**：
 
 ```text
 GL_VENDOR   = Collabora Ltd
@@ -238,8 +284,28 @@ non-background pixels = 288000 / 288000 (100.0%), max luminance sum = 408 at (15
 ```
 
 三次重复测得 **357 / 386 / 397 FPS**（360×800 逻辑分辨率，`wl_shm` 拷贝开销已含）；
-原生 1080×2400 全屏渲染为 **64–83 FPS**（此值受 `glReadPixels` + `wl_shm` 双拷贝限制，
-**不代表 GPU 上限**）。
+原生 1080×2400 全屏渲染 **64–83 FPS**。
+
+**Mesa 25.0.7（升级后，同一天下午）**：
+
+```text
+GL_VENDOR   = Mesa
+GL_RENDERER = zink Vulkan 1.3(Mali-G57 (ARM_PROPRIETARY))
+GL_VERSION  = OpenGL ES 2.0 Mesa 25.0.7-2~bpo12+1
+presented 200 frames ... = 75–78 FPS on 360x800 (wl_shm, zink GPU raster)
+GL_ERROR = 0x0
+non-background pixels = 288000 / 288000 (100.0%)
+```
+
+1080×2400：`21–26 FPS`，像素 100% 覆盖，`GL_ERROR=0x0`，帧缓冲内容哈希与
+Mesa 22 完全一致（`f0fee20f9e1232ab`，360×800 固定 60 帧）。
+
+> ⚠️ **这里的 FPS 下降不是 GPU 变慢**。去掉 `glReadPixels` 与 `wl_shm` 拷贝、
+> 只测渲染时，Mesa 25 **更快**（1080×2400：174–176 FPS vs 22.3.6 的 153–248）；
+> 变慢的是 Mesa 24 起重写的 zink **同步回读**路径（`glReadPixels` 从 5–9 ms/帧
+> 涨到 65–72 ms/帧）。用 PBO（`GL_PIXEL_PACK_BUFFER` + `glMapBufferRange`）
+> 可压到 8–12 ms/帧。Phase 2 的 `phoc gles2` 走 dmabuf 直接 scanout，不经回读，
+> 故不受影响。完整数据见 [`mesa/README.md` 4.3 节](mesa/README.md#43-关于-glreadpixels-回读性能重要不是-gpu-退化)。
 
 截图：`test/screenshot-phase1-zink3d.png`（1080×2400，屏幕上可见蓝色渐变立方体，
 背景 `#0f1017`，左上角时钟与底部手势条为真实 Phosh 界面）。
@@ -263,7 +329,37 @@ panic / BUG:               : 0
 
 ## 5. 阻塞点（**必须如实记录**）
 
-### 5.1 `vkcube-wayland` / `glmark2-es2-wayland` 无法创建 surface
+### 5.0 Mesa 22.3.6 的 zink window surface 段错误 —— ✅ **已修复**
+
+这是本轮 Mesa 升级要解决的核心问题，**现已消除**：
+
+```text
+# 升级前（Mesa 22.3.6）
+EGL 1.5
+eglCreateWindowSurface -> 0x55825c2890 err=0x3000
+eglCreateContext -> 0x55825c3130 err=0x3000
+STEP: eglMakeCurrent(window) ...
+Segmentation fault (exit 139)
+# gdb: ldr w2, [x0, #8]  ; x0 = 0x0   in zink_dri.so
+
+# 升级后（Mesa 25.0.7）
+eglCreateWindowSurface -> 0x557874fa40 err=0x3000
+eglCreateContext -> 0x55787500b0 err=0x3000
+STEP: eglMakeCurrent(window) ...
+makeCurrent OK, GL_RENDERER=zink Vulkan 1.3(Mali-G57 (ARM_PROPRIETARY))
+STEP: eglSwapBuffers ...
+swap OK, GL_ERROR=0x0
+```
+
+`glmark2-es2-wayland` 同步从 **exit 139 SIGSEGV → exit 0**。
+升级步骤与回退方式见 [`mesa/README.md`](mesa/README.md)。
+
+> 注意：升级后 `glmark2-es2-wayland` **能正常创建 surface 并出帧**，
+> 但 `vkcube-wayland`（走原生 `VK_KHR_wayland_surface` swapchain）**仍失败**，
+> 原因是下面 5.1 的 `zwp_linux_dmabuf_v1` 缺失——那是 compositor 侧的前提，
+> 与 Mesa 版本无关。
+
+### 5.1 `vkcube-wayland` 无法创建 surface（Mesa 升级后仍存在）
 
 ```text
 $ vkcube-wayland
@@ -310,18 +406,10 @@ ERROR(.../wsi/wayland/surface.cpp:261):
    ```
    即使把 `phoc` 切成 `gles2`，没有 render node 也起不来。
 
-3. **Mesa 22.3 zink 在 EGL window surface 上有独立 bug**
-   即便在嵌套 wlroots（`WLR_BACKENDS=headless WLR_RENDERER=gles2`）里，
-   `eglCreateWindowSurface` 成功（返回非 NULL），但紧接着
-   `eglMakeCurrent` 在 `zink_dri.so` 里段错误：
-   ```text
-   STEP: eglMakeCurrent(window) ...
-   0x...fa70 in ?? () from /usr/lib/aarch64-linux-gnu/dri/zink_dri.so
-   => ldr w2, [x0, #8]     ; x0 = 0x0
-   ```
-   `x0 = NULL` 解引用。而 **surfaceless / pbuffer 路径完全正常**
-   （`GL_RENDERER=zink (Mali-G57)`、`glGetError()=0`），说明是 Mesa 22.3 zink 的
-   Wayland/wl_drm 窗口后端问题，不是 malisx2 或我们的层的问题。
+3. ~~**Mesa 22.3 zink 在 EGL window surface 上有独立 bug**~~ —— **本轮已修复**
+   （见 5.0）。升级到 Mesa 25.0.7 后 `eglMakeCurrent(window)` 正常返回，
+   `eglSwapBuffers` 成功，`glmark2-es2-wayland` 不再段错误。
+   该 bug 只在 22.3.6 出现，surfaceless / pbuffer 路径当时就正常。
 
 ### 5.2 为什么没有直接切 `gles2`
 
@@ -337,16 +425,20 @@ ERROR(.../wsi/wayland/surface.cpp:261):
 ### 5.3 已排除的干扰项
 
 - `glmark2-es2-wayland` 在 `llvmpipe` 下可正常跑（`GL_RENDERER=llvmpipe`，
-  `clear` 场景 242 FPS），说明 glmark2 本身没问题，崩溃只发生在 zink。
+  `clear` 场景 242 FPS），说明 glmark2 本身没问题。
 - `vkcube-wayland` 在没有 WSI 层时是干净的
   `vkEnumerateInstanceExtensionProperties failed to find VK_KHR_wayland_surface`，
   说明层确实提供了扩展；失败发生在**真正创建 surface** 时。
-- `glmark2-es2-wayland --off-screen` 的段错误与 `vkcube` 同源（都走
-  `eglMakeCurrent` 的 window surface 路径），不是 glmark2 的参数问题。
+- ~~`glmark2-es2-wayland --off-screen` 的段错误与 `vkcube` 同源~~：升级到
+  Mesa 25.0.7 后 `glmark2-es2-wayland --off-screen` 与窗口模式**都正常**
+  （exit 0），进一步证明 22.3.6 的段错误是 Mesa 侧、而非 glmark2 参数问题。
 
 ---
 
 ## 6. 下一步（Phase 2 建议）
+
+> **Mesa 上游障碍已扫清**（25.0.7 已装，window surface 不再崩，
+> `rmx_zink_layer` 无需改动）。Phase 2 只剩下面两步环境前提。
 
 | 步骤 | 内容 | 风险 |
 |---|---|---|
@@ -364,4 +456,6 @@ ERROR(.../wsi/wayland/surface.cpp:261):
   （`sdboot/mkdebian.sh` 已加入名单）。
 - `../sdboot/debian_src/usr/local/share/rmx-gpu/` — rootfs 内预置的 opt-in 运行时配置
   （`zink-env.sh`、ICD/层 manifest 副本、udev 规则副本），**不改变**默认 pixman 桌面。
+- `mesa/README.md` — Mesa 22.3.6 → 25.0.7 的升级/回退步骤、依赖链与全部实测对比；
+  `mesa/build-mesa-zink.sh` — 隔离前缀源码编译（路线 B，已验证 24.3.4）。
 - `../HARDWARE_MATRIX.md`、`../README.md` — 已同步本轮实测状态。
