@@ -1,0 +1,4 @@
+# RMX2111: allow the desktop user to ask for an in-place Phosh session restart
+# (used by "Log out" and by Settings -> Region & Language after a language
+# change).  Only this one root helper is permitted, with no password.
+rmx ALL=(root) NOPASSWD: /sbin/rmx-session-restart-root

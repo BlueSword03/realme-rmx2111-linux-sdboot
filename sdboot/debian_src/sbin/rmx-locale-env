@@ -1,0 +1,121 @@
+#!/bin/sh
+# ============================================================================
+# rmx-locale-env — resolve the *effective* locale for the rmx graphical session
+#
+# Source this file (POSIX sh) before exec'ing the session:
+#
+#     . /sbin/rmx-locale-env          # sets/exports LANG and LANGUAGE
+#
+# Why this exists
+# ---------------
+# Phosh/phoc are started by /sbin/start-phosh as root and then re-exec'd as
+# user rmx through `runuser -> dbus-run-session -> run-phosh.sh`.  The user's
+# language choice from "Settings -> Region & Language" is stored by
+# accounts-daemon in:
+#
+#     /var/lib/AccountsService/users/rmx      [User] Language=zh_CN.UTF-8
+#
+# but the old run-phosh.sh only sourced /etc/default/locale (which stays
+# en_US.UTF-8), so the choice was written to disk and then silently ignored.
+# The session always came up in English.
+#
+# Second half of the bug: gettext looks up translations per locale directory.
+# On this image:
+#     * phosh.mo lives in /usr/share/locale/zh_Hans_CN/LC_MESSAGES/
+#     * gtk30.mo / gnome-control-center-2.0.mo / squeekboard.mo live in
+#       /usr/share/locale/zh_CN/LC_MESSAGES/
+# A plain `LANG=zh_CN.UTF-8` cannot find phosh.mo, so Phosh's own strings
+# stayed English even when apps were Chinese.  LANGUAGE is a gettext-only
+# override that is searched in order, so exporting
+#     LANGUAGE=zh_CN:zh_Hans_CN:zh
+# makes both trees hit.
+#
+# This helper is the single source of truth used by start-phosh (phoc itself),
+# run-phosh.sh (phosh + all apps) and any tooling that wants the same answer.
+# ============================================================================
+
+# Print the raw value stored by AccountsService, if any.
+_rmx_acct_language() {
+    _acct="${RMX_ACCOUNTS_USER_FILE:-/var/lib/AccountsService/users/rmx}"
+    [ -r "$_acct" ] || return 1
+    # [User] section only; Language= is a top-level key in that section.
+    sed -n 's/^[[:space:]]*Language[[:space:]]*=[[:space:]]*//p' "$_acct" 2>/dev/null \
+        | head -n 1 | tr -d ' \t\r\n'
+}
+
+# Print the system default from /etc/default/locale, if any.
+_rmx_default_language() {
+    [ -r /etc/default/locale ] || return 1
+    sed -n 's/^[[:space:]]*LANG[[:space:]]*=[[:space:]]*//p' /etc/default/locale 2>/dev/null \
+        | head -n 1 | tr -d ' \t\r\n"'
+}
+
+# Is a locale actually generated on this system?  locale -a prints e.g.
+# "zh_CN.utf8" (lower-case suffix), while configuration uses "zh_CN.UTF-8".
+_rmx_locale_generated() {
+    _want=$(printf '%s' "$1" | tr 'A-Z' 'a-z' | sed 's/\.utf-8$/.utf8/; s/\.utf8$/.utf8/')
+    locale -a 2>/dev/null | tr 'A-Z' 'a-z' | grep -qx "$_want"
+}
+
+# Map a locale id to the (LANG, LANGUAGE) pair the session should use.
+_rmx_build_env() {
+    case "$1" in
+        zh_CN*|zh_Hans*|zh_Hans_CN*|zh)
+            LANG=zh_CN.UTF-8
+            LANGUAGE=zh_CN:zh_Hans_CN:zh
+            ;;
+        en*|en_US*)
+            LANG=en_US.UTF-8
+            LANGUAGE=en_US:en
+            ;;
+        *)
+            LANG=$1
+            LANGUAGE=
+            ;;
+    esac
+    # If the requested catalogue was never generated, degrade to English
+    # rather than leaving the session with untranslated "C" strings.
+    if ! _rmx_locale_generated "$LANG"; then
+        LANG=en_US.UTF-8
+        LANGUAGE=en_US:en
+    fi
+}
+
+# Priority:
+#   1. AccountsService user file  (authoritative: Settings -> Region & Language)
+#   2. inherited LANG/LANGUAGE    (start-phosh already resolved it as root; the
+#                                  users/ dir is 0700 root, so run-phosh.sh as
+#                                  rmx cannot re-read the file and must keep
+#                                  what it inherited)
+#   3. /etc/default/locale        (system default)
+_rmx_raw=$(_rmx_acct_language)
+
+if [ -n "$_rmx_raw" ]; then
+    # Normalise an explicit "C"/"POSIX" (no translations) to the safe default.
+    case "$_rmx_raw" in
+        C|POSIX|C.UTF-8|C.utf8) _rmx_raw=en_US.UTF-8 ;;
+    esac
+    _rmx_build_env "$_rmx_raw"
+elif [ -n "${LANG:-}" ] && [ -n "${LANGUAGE:-}" ]; then
+    : # keep the inherited, already-resolved values
+elif [ -n "${LANG:-}" ]; then
+    _rmx_build_env "$LANG"
+else
+    _rmx_raw=$(_rmx_default_language)
+    [ -n "$_rmx_raw" ] || _rmx_raw=en_US.UTF-8
+    case "$_rmx_raw" in
+        C|POSIX|C.UTF-8|C.utf8) _rmx_raw=en_US.UTF-8 ;;
+    esac
+    _rmx_build_env "$_rmx_raw"
+fi
+
+# LC_ALL (if inherited from a service manager or sshd) overrides LANG and
+# breaks the per-user choice.  Clear every conflicting LC_* that we do not
+# explicitly control so LANGUAGE/LANG win.
+unset LC_ALL LC_MESSAGES LC_CTYPE LC_NUMERIC LC_TIME LC_COLLATE \
+      LC_MONETARY LC_PAPER LC_NAME LC_ADDRESS LC_TELEPHONE LC_MEASUREMENT \
+      LC_IDENTIFICATION 2>/dev/null || true
+
+export LANG LANGUAGE
+
+# Diagnostic:  sh -c '. /sbin/rmx-locale-env; echo "LANG=$LANG LANGUAGE=$LANGUAGE"'

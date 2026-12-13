@@ -145,7 +145,7 @@ overlay() {
     # Debian 专属 /init、firstboot 与 XFCE 桌面启停脚本
     install -m 0755 "$DSRC/init" "$RFS/init"
     install -m 0755 "$DSRC/sbin/debian-firstboot" "$RFS/sbin/debian-firstboot"
-    for f in start-xfce stop-xfce display-mode start-xorg start-wayland start-phosh fix-touch-abs rmx-brightness-daemon rmx-lowbatt-guard rmx-session-daemon rmx-bt-bridge rmx-rfkill-daemon rmx-jack-daemon rmx-haptics-bridge rmx-sensor-proxy rmx-torch reboot poweroff; do
+    for f in start-xfce stop-xfce display-mode start-xorg start-wayland start-phosh rmx-locale-env rmx-session-restart rmx-session-restart-root rmx-localed fix-touch-abs rmx-brightness-daemon rmx-lowbatt-guard rmx-session-daemon rmx-bt-bridge rmx-rfkill-daemon rmx-jack-daemon rmx-haptics-bridge rmx-sensor-proxy rmx-torch reboot poweroff; do
         [[ -f "$DSRC/sbin/$f" ]] && install -m 0755 "$DSRC/sbin/$f" "$RFS/sbin/$f"
     done
     if [[ -x "$RFS/sbin/start-phosh" ]]; then
@@ -179,22 +179,38 @@ overlay() {
         mkdir -p "$RFS/etc/elogind/logind.conf.d"
         install -m 0644 "$DSRC/etc/elogind/logind.conf.d/10-rmx2111.conf" "$RFS/etc/elogind/logind.conf.d/10-rmx2111.conf"
     fi
-    for rule in 50-rmx-power.rules 50-rmx-network.rules; do
+    for rule in 50-rmx-power.rules 50-rmx-network.rules 50-rmx-locale.rules; do
         if [[ -f "$DSRC/etc/polkit-1/rules.d/$rule" ]]; then
             mkdir -p "$RFS/etc/polkit-1/rules.d"
             install -m 0644 "$DSRC/etc/polkit-1/rules.d/$rule" "$RFS/etc/polkit-1/rules.d/$rule"
         fi
     done
+    # systemd-localed is absent (no systemd) -> our own locale1 provider.
+    if [[ -f "$DSRC/usr/share/polkit-1/actions/org.freedesktop.locale1.policy" ]]; then
+        mkdir -p "$RFS/usr/share/polkit-1/actions"
+        install -m 0644 "$DSRC/usr/share/polkit-1/actions/org.freedesktop.locale1.policy" \
+            "$RFS/usr/share/polkit-1/actions/org.freedesktop.locale1.policy"
+    fi
     if [[ -f "$DSRC/etc/NetworkManager/conf.d/10-rmx2111.conf" ]]; then
         mkdir -p "$RFS/etc/NetworkManager/conf.d"
         install -m 0644 "$DSRC/etc/NetworkManager/conf.d/10-rmx2111.conf" "$RFS/etc/NetworkManager/conf.d/10-rmx2111.conf"
     fi
-    for dbus_cfg in 99-rmx-bluetooth.conf net.hadess.SensorProxy.conf; do
+    for dbus_cfg in 99-rmx-bluetooth.conf net.hadess.SensorProxy.conf org.freedesktop.locale1.conf; do
         if [[ -f "$DSRC/etc/dbus-1/system.d/$dbus_cfg" ]]; then
             mkdir -p "$RFS/etc/dbus-1/system.d"
             install -m 0644 "$DSRC/etc/dbus-1/system.d/$dbus_cfg" "$RFS/etc/dbus-1/system.d/$dbus_cfg"
         fi
     done
+    if [[ -f "$DSRC/usr/share/dbus-1/system-services/org.freedesktop.locale1.service" ]]; then
+        mkdir -p "$RFS/usr/share/dbus-1/system-services"
+        install -m 0644 "$DSRC/usr/share/dbus-1/system-services/org.freedesktop.locale1.service" \
+            "$RFS/usr/share/dbus-1/system-services/org.freedesktop.locale1.service"
+    fi
+    # Passwordless sudo for the one root helper that restarts the Phosh session.
+    if [[ -f "$DSRC/etc/sudoers.d/90-rmx-session" ]]; then
+        mkdir -p "$RFS/etc/sudoers.d"
+        install -m 0440 "$DSRC/etc/sudoers.d/90-rmx-session" "$RFS/etc/sudoers.d/90-rmx-session"
+    fi
     if [[ -f "$DSRC/etc/bluetooth/main.conf" ]]; then
         mkdir -p "$RFS/etc/bluetooth"
         install -m 0644 "$DSRC/etc/bluetooth/main.conf" "$RFS/etc/bluetooth/main.conf"
@@ -207,6 +223,13 @@ overlay() {
     if [[ -f "$DSRC/usr/share/applications/rmx-torch.desktop" ]]; then
         mkdir -p "$RFS/usr/share/applications"
         install -m 0644 "$DSRC/usr/share/applications/rmx-torch.desktop" "$RFS/usr/share/applications/rmx-torch.desktop"
+    fi
+    # Override the upstream desktop file so the app-grid label is Chinese
+    # (the Debian package ships no zh_CN translations for it).
+    if [[ -f "$DSRC/usr/share/applications/org.sigxcpu.MobileSettings.desktop" ]]; then
+        mkdir -p "$RFS/usr/share/applications"
+        install -m 0644 "$DSRC/usr/share/applications/org.sigxcpu.MobileSettings.desktop" \
+            "$RFS/usr/share/applications/org.sigxcpu.MobileSettings.desktop"
     fi
     [[ -f "$REPO/gfx/x11-kms-bridge.c" ]] && install -m 0644 "$REPO/gfx/x11-kms-bridge.c" "$RFS/opt/kms/x11-kms-bridge.c"
 
@@ -223,6 +246,23 @@ overlay() {
     if [[ -f "$REPO/gfx/fonts/DejaVuSans-Bold.ttf" ]]; then
         install -m 0644 "$REPO/gfx/fonts/DejaVuSans-Bold.ttf" "$RFS/usr/share/fonts/DejaVuSans-Bold.ttf"
     fi
+
+    # 中文翻译补齐：
+    #   * Debian bookworm 的 phosh 包只在 zh_Hans_CN 下带 phosh.mo，且上游
+    #     0.24 的该文件只有 8 条（登录/锁屏），桌面网格的 "Search apps…"、
+    #     "Show All Apps"、"Lock Screen"、"Logout" 等字符串缺失，导致
+    #     LANG=zh_CN 时 Phosh 自身仍是英文。
+    #   * phosh-mobile-settings 完全没有中文 .mo。
+    # 这里安装合并后的完整 phosh.mo（zh_Hans_CN 供 phosh 使用）与
+    # phosh-mobile-settings.mo（zh_CN），两处 .po 源随仓库保存以便复核。
+    for pair in \
+        "usr/share/locale/zh_Hans_CN/LC_MESSAGES/phosh.mo" \
+        "usr/share/locale/zh_CN/LC_MESSAGES/phosh-mobile-settings.mo"; do
+        if [[ -f "$DSRC/$pair" ]]; then
+            mkdir -p "$RFS/$(dirname "$pair")"
+            install -m 0644 "$DSRC/$pair" "$RFS/$pair"
+        fi
+    done
 
     # 预置 DNS，确保首次开机后立刻可解析
     printf "nameserver 223.5.5.5\nnameserver 119.29.29.29\nnameserver 8.8.8.8\n" > "$RFS/etc/resolv.conf"

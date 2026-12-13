@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=org.freedesktop.locale1
+Exec=/usr/bin/python3 /sbin/rmx-localed
+User=root

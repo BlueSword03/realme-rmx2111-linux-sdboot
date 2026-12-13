@@ -1,0 +1,36 @@
+#!/bin/sh
+# ============================================================================
+# rmx-session-restart — restart the Phosh session *in place*
+#
+# Started by rmx-session-daemon (running as user rmx) when the user picks
+# "Log out" in Phosh, or when "Settings -> Region & Language" asks for a
+# session restart after a language change (gnome-control-center calls
+# org.gnome.SessionManager.Logout).
+#
+# There is no display manager / greeter on this image, so "log out" really
+# means: tear the session down and bring a fresh one back up with the same
+# renderer (/etc/rmx-gpu-renderer).  A fresh session re-reads
+# /var/lib/AccountsService/users/rmx, which is what makes the new language
+# take effect immediately.
+#
+# This helper runs as rmx, so it cannot write /run or call start-phosh
+# directly (start-phosh needs root for stop_phosh/seatd).  It hands the work
+# to a root-side helper through sudo, which is already passwordless for rmx.
+# ============================================================================
+
+sleep 0.5
+
+# The root helper is what actually re-execs start-phosh; it must run detached
+# from this process (which gets killed together with the old session).
+# NOTE: never redirect into /tmp/rmx-session-restart.log here — that file is
+# created by root and this script runs as rmx, so the shell would die with
+# "Permission denied" *before* sudo ever runs.  The root helper owns its log.
+if command -v sudo >/dev/null 2>&1; then
+    sudo -n /sbin/rmx-session-restart-root </dev/null >/dev/null 2>&1 &
+    exit 0
+fi
+
+# Fallback when sudo is unavailable: log to a file this user can write.
+echo "[rmx-session-restart] sudo unavailable; cannot restart session" \
+    >> /tmp/rmx-session-restart-user.log 2>&1
+exit 1

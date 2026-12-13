@@ -1,0 +1,155 @@
+#!/usr/bin/python3
+"""rmx-localed — minimal org.freedesktop.locale1 for RMX2111 (no systemd)
+
+The image has no systemd, so systemd-localed does not exist and the
+"Region & Language" panel in gnome-control-center cannot apply the *system*
+(locale1) part of the setting: it logs "Failed to contact localed" and the
+"Login Language" row is dead.
+
+This daemon implements just enough of the real org.freedesktop.locale1
+interface for gnome-control-center 43:
+
+    property  Locale (as)                     e.g. ["LANG=zh_CN.UTF-8"]
+    method    SetLocale(as, b)                writes /etc/default/locale
+    method    SetVConsoleKeyboard(s,s,b,b)    accepted, no-op
+    method    SetX11Keyboard(s,s,b,b,b,b)     accepted, no-op
+
+It runs as root on the *system* bus, started by /sbin/start-phosh.  The
+matching polkit policy (org.freedesktop.locale1.policy) + rule
+(50-rmx-locale.rules) let the `rmx` user call SetLocale without a password.
+
+Security: every entry is validated as KEY=VALUE with KEY restricted to the
+LANG/LANGUAGE/LC_* family, so the file cannot be used to inject shell code.
+"""
+
+import os
+import re
+import sys
+
+import dbus
+import dbus.mainloop.glib
+import dbus.service
+from gi.repository import GLib
+
+BUS_NAME = "org.freedesktop.locale1"
+OBJ_PATH = "/org/freedesktop/locale1"
+IFACE = "org.freedesktop.locale1"
+PROPS = "org.freedesktop.DBus.Properties"
+
+LOCALE_FILE = "/etc/default/locale"
+ALLOWED_KEY = re.compile(r"^(LANG|LANGUAGE|LC_[A-Z_]+)$")
+ENTRY = re.compile(r'^(LANG|LANGUAGE|LC_[A-Z_]+)="?([^"\n]*)"?$')
+
+
+def log(msg):
+    sys.stdout.write(f"[rmx-localed] {msg}\n")
+    sys.stdout.flush()
+
+
+def read_locale():
+    out = []
+    try:
+        with open(LOCALE_FILE, "r", encoding="utf-8") as f:
+            for line in f:
+                m = ENTRY.match(line.strip())
+                if m:
+                    out.append(f"{m.group(1)}={m.group(2)}")
+    except FileNotFoundError:
+        pass
+    return out
+
+
+def norm_locale(value):
+    """zh_CN.utf8 -> zh_CN.UTF-8 so AccountsService and glib agree."""
+    if "." in value:
+        base, _, codeset = value.partition(".")
+        return f"{base}.{codeset.upper()}"
+    return value
+
+
+class LocaleService(dbus.service.Object):
+    def __init__(self, bus):
+        super().__init__(bus, OBJ_PATH)
+        self.bus = bus
+        self.locale = read_locale()
+
+    def _emit_changed(self):
+        self.PropertiesChanged(
+            IFACE, {"Locale": dbus.Array(self.locale, signature="s")}, []
+        )
+
+    @dbus.service.method(PROPS, in_signature="ss", out_signature="v")
+    def Get(self, interface, prop):
+        if interface == IFACE and prop == "Locale":
+            return dbus.Array(self.locale, signature="s")
+        raise dbus.exceptions.DBusException(f"Unknown property {interface}.{prop}")
+
+    @dbus.service.method(PROPS, in_signature="s", out_signature="a{sv}")
+    def GetAll(self, interface):
+        if interface == IFACE:
+            return {"Locale": dbus.Array(self.locale, signature="s")}
+        return {}
+
+    @dbus.service.signal(PROPS, signature="sa{sv}as")
+    def PropertiesChanged(self, interface, changed, invalidated):
+        pass
+
+    @dbus.service.method(IFACE, in_signature="asb", out_signature="")
+    def SetLocale(self, locales, user_interaction):
+        wanted = {}
+        for raw in locales:
+            entry = str(raw)
+            key, sep, value = entry.partition("=")
+            key = key.strip()
+            value = norm_locale(value.strip())
+            if not sep or not ALLOWED_KEY.match(key) or not value:
+                log(f"SetLocale: rejecting malformed entry {entry!r}")
+                continue
+            wanted[key] = value
+
+        if not wanted:
+            log("SetLocale: nothing valid to apply")
+            return
+
+        lines = [f"{k}={v}" for k, v in wanted.items()]
+        tmp = LOCALE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write("\n".join(sorted(lines)) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, LOCALE_FILE)
+        os.chmod(LOCALE_FILE, 0o644)
+        os.sync()
+
+        self.locale = lines
+        # Make the change visible to already-running login shells too.
+        log(f"SetLocale: {lines}")
+        self._emit_changed()
+
+    @dbus.service.method(IFACE, in_signature="ssbb", out_signature="")
+    def SetVConsoleKeyboard(self, keymap, keymap_toggle, convert, user_interaction):
+        log(f"SetVConsoleKeyboard({keymap!r}) accepted (no-op)")
+
+    @dbus.service.method(IFACE, in_signature="ssssbb", out_signature="")
+    def SetX11Keyboard(self, layout, model, variant, options,
+                       convert, user_interaction):
+        log(f"SetX11Keyboard({layout!r}) accepted (no-op)")
+
+
+def main():
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    bus = dbus.SystemBus()
+    name = dbus.service.BusName(BUS_NAME, bus, allow_replacement=False,
+                                replace_existing=True, do_not_queue=True)
+    service = LocaleService(bus)
+    log(f"serving {BUS_NAME} (Locale={service.locale})")
+    loop = GLib.MainLoop()
+    try:
+        loop.run()
+    except KeyboardInterrupt:
+        pass
+    del service, name
+
+
+if __name__ == "__main__":
+    main()

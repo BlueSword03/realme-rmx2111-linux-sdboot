@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!--
+  org.freedesktop.locale1 — provided by /sbin/rmx-localed on RMX2111.
+  systemd-localed is absent on this image (no systemd), so the action must be
+  declared here or gnome-control-center's polkit_permission_new_sync() fails
+  and the "Login Language / Formats" rows stay insensitive.
+  Defaults allow the *active local* session through; 50-rmx-locale.rules
+  narrows/confirms it for the rmx user.
+-->
+<policyconfig>
+  <vendor>RMX2111 SD-Boot</vendor>
+  <vendor_url>https://github.com/</vendor_url>
+  <action id="org.freedesktop.locale1.set-locale">
+    <description>Set system locale</description>
+    <message>Authentication is required to set the system locale</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+  <action id="org.freedesktop.locale1.set-keyboard">
+    <description>Set system keyboard settings</description>
+    <message>Authentication is required to set the system keyboard</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

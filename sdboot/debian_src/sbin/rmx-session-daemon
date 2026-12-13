@@ -25,6 +25,7 @@ SM_BUS_NAME = "org.gnome.SessionManager"
 SM_OBJ_PATH = "/org/gnome/SessionManager"
 SM_IFACE = "org.gnome.SessionManager"
 RENDERER_HELPER = "/usr/libexec/gnome-control-center-print-renderer"
+SESSION_RESTART = "/sbin/rmx-session-restart"
 PRESENCE_PATH = "/org/gnome/SessionManager/Presence"
 PRESENCE_IFACE = "org.gnome.SessionManager.Presence"
 PROPS_IFACE = "org.freedesktop.DBus.Properties"
@@ -207,6 +208,31 @@ class SessionManagerService(dbus.service.Object):
 
     def _on_confirmed_logout(self):
         log("EndSessionDialog -> ConfirmedLogout")
+        self.restart_session()
+
+    def restart_session(self):
+        """Tear down and bring the session straight back up.
+
+        There is no greeter: a logout must re-exec start-phosh so the user
+        ends up at a fresh desktop (and, importantly for Settings -> Region &
+        Language, a session that re-reads the AccountsService Language=).
+        """
+        if os.access(SESSION_RESTART, os.X_OK):
+            log(f"logout -> {SESSION_RESTART} (detached)")
+            try:
+                subprocess.Popen(
+                    [SESSION_RESTART],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                return
+            except Exception as e:
+                log(f"session restart failed: {e}")
+        # Fallback: plain teardown leaves a black screen, so only do it if the
+        # helper is missing *and* log loudly.
+        log("WARNING: rmx-session-restart missing; killing phoc only")
         os.system("pkill -x phoc 2>/dev/null || true")
 
     def wake_display(self):
@@ -310,8 +336,11 @@ class SessionManagerService(dbus.service.Object):
 
     @dbus.service.method(SM_IFACE, in_signature="u", out_signature="")
     def Logout(self, mode):
-        log(f"Logout({mode}) requested")
-        self.open_end_session_dialog(0)
+        # gnome-session logs out immediately here; the caller (Phosh power
+        # menu / gcc Region panel "Restart") is responsible for confirmation.
+        # Re-exec start-phosh instead of dying to a black screen.
+        log(f"Logout({mode}) requested -> restarting session")
+        self.restart_session()
 
     @dbus.service.signal(SM_IFACE, signature="")
     def SessionRunning(self):

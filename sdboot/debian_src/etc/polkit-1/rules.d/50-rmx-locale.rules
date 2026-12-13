@@ -1,0 +1,13 @@
+/* RMX2111: let the single desktop user (rmx) change the system locale and
+ * keyboard without a password.  There is no greeter and no admin prompt UI
+ * (no polkit authentication agent in the Phosh session), so the default
+ * `auth_admin` would make "Settings -> Region & Language -> Login Language"
+ * silently do nothing.  This matches the existing 50-rmx-power.rules /
+ * 50-rmx-network.rules policy for the same user. */
+polkit.addRule(function(action, subject) {
+    if ((action.id === "org.freedesktop.locale1.set-locale" ||
+         action.id === "org.freedesktop.locale1.set-keyboard") &&
+        subject.user === "rmx") {
+        return polkit.Result.YES;
+    }
+});

@@ -41,6 +41,14 @@ GUARD_STOP_FLAG="/run/rmx-phoc-guard.stop"
 
 log() { printf '[phosh] %s\n' "$*"; }
 
+# Effective session locale (AccountsService Language= wins over
+# /etc/default/locale).  Exported here so phoc/phosh and every child start
+# with the user's language, and so run-phosh.sh can simply re-source it.
+if [ -r /sbin/rmx-locale-env ]; then
+    . /sbin/rmx-locale-env
+    log "session locale: LANG=$LANG LANGUAGE=$LANGUAGE"
+fi
+
 read_renderer() {
     r=""
     [ -r "$RENDERER_CONF" ] && r=$(tr -d ' \t\r\n' < "$RENDERER_CONF" 2>/dev/null || true)
@@ -286,6 +294,22 @@ pidof systemd-udevd >/dev/null 2>&1 || {
 mkdir -p /run/dbus
 [ -S /run/dbus/system_bus_socket ] || dbus-daemon --system --fork 2>/dev/null || true
 
+# Start our minimal org.freedesktop.locale1 provider (systemd-localed is not
+# installed on this image).  gnome-control-center's Region & Language panel
+# needs it for the "Login Language / Formats" rows and to persist the system
+# locale into /etc/default/locale.
+if [ -x /sbin/rmx-localed ] && ! pgrep -f '/sbin/rmx-localed' >/dev/null 2>&1; then
+    python3 /sbin/rmx-localed >/tmp/rmx-localed.log 2>&1 &
+    sleep 0.2
+fi
+# accounts-daemon owns /var/lib/AccountsService/users/*.Language and is what
+# gnome-control-center actually calls for the per-user language.  It is
+# D-Bus activatable, but start it eagerly so the panel's first read is warm.
+if [ -x /usr/libexec/accounts-daemon ] && ! pidof accounts-daemon >/dev/null 2>&1; then
+    /usr/libexec/accounts-daemon >/tmp/accounts-daemon.log 2>&1 &
+    sleep 0.2
+fi
+
 # Start elogind (provides org.freedesktop.login1 + PolKit session without systemd)
 if [ -x /lib/elogind/elogind ]; then
     if [ -f /etc/pam.d/runuser ] && [ -e /lib/aarch64-linux-gnu/security/pam_elogind.so ]; then
@@ -354,6 +378,12 @@ printf '[Settings]\ngtk-enable-animations=0\n' > /home/rmx/.config/gtk-4.0/setti
 
 cat > /home/rmx/.config/phosh/run-phosh.sh <<'RUNEOF'
 #!/bin/sh
+# ---- locale: the user's Settings -> Region & Language choice must win ----
+# Resolve LANG/LANGUAGE from /var/lib/AccountsService/users/rmx (falling back
+# to /etc/default/locale).  This is what makes a language switch actually take
+# effect on the *next* phosh start, and it also clears a stale LC_ALL that
+# would otherwise pin the session to English.
+[ -r /sbin/rmx-locale-env ] && . /sbin/rmx-locale-env
 export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}"
 export DISPLAY="${DISPLAY:-:0}"
 export GDK_BACKEND=wayland
@@ -361,14 +391,10 @@ export QT_QPA_PLATFORM=wayland
 export GSK_RENDERER=cairo
 export XDG_CURRENT_DESKTOP=Phosh:GNOME
 export XDG_SESSION_TYPE=wayland
-if [ -r /etc/default/locale ]; then
-    . /etc/default/locale
-fi
-export LANG="${LANG:-C.UTF-8}"
 
 dbus-update-activation-environment \
     WAYLAND_DISPLAY DISPLAY GDK_BACKEND QT_QPA_PLATFORM GSK_RENDERER \
-    XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_RUNTIME_DIR LANG 2>/dev/null || true
+    XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_RUNTIME_DIR LANG LANGUAGE 2>/dev/null || true
 
 gsettings set org.gnome.desktop.input-sources sources "[('xkb', 'us')]" 2>/dev/null || true
 gsettings set org.gnome.desktop.a11y.applications screen-keyboard-enabled true 2>/dev/null || true

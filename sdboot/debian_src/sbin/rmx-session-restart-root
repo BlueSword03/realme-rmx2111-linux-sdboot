@@ -1,0 +1,35 @@
+#!/bin/sh
+# ============================================================================
+# rmx-session-restart-root — root side of the in-place Phosh session restart
+#
+# Invoked (via sudo -n) by /sbin/rmx-session-restart, which itself is started
+# by rmx-session-daemon as user rmx.  Kept separate because re-execing
+# start-phosh requires root (stop_phosh kills processes owned by other uids,
+# seatd must be restarted, and /run must be writable).
+#
+# Deduplicates concurrent requests with /run/rmx-session-restart.lock so a
+# double "Log out" tap cannot spawn two competing sessions.
+# ============================================================================
+
+sleep 1
+
+# A stale lock (previous restart died before exec) must not wedge logouts.
+if [ -e /run/rmx-session-restart.lock ]; then
+    if [ -n "$(find /run/rmx-session-restart.lock -mmin +1 2>/dev/null)" ]; then
+        rm -f /run/rmx-session-restart.lock
+    else
+        exit 0
+    fi
+fi
+mkdir -p /run 2>/dev/null || true
+: > /run/rmx-session-restart.lock 2>/dev/null || true
+
+{
+    printf '[rmx-session-restart-root] %s restarting session (renderer=%s, lang=%s)\n' \
+        "$(date -Is 2>/dev/null || date)" \
+        "$(tr -d ' \t\r\n' < /etc/rmx-gpu-renderer 2>/dev/null || echo unknown)" \
+        "$(sed -n 's/^[[:space:]]*Language[[:space:]]*=[[:space:]]*//p' /var/lib/AccountsService/users/rmx 2>/dev/null | head -n1)"
+} >> /tmp/rmx-session-restart.log 2>&1
+
+rm -f /run/rmx-session-restart.lock
+exec /sbin/start-phosh >> /tmp/rmx-session-restart.log 2>&1
