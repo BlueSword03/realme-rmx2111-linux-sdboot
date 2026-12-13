@@ -12,15 +12,15 @@ realme V5（RMX2111 / MT6853 / 天玑 720）的 **SD 卡无损双系统 Linux** 
 
 | 能力 | 状态 | 说明 |
 |---|---|---|
-| **内核与启动链** | ✅ | 自编内核构建 **`#12`**（`4.14.186-by-sanba-coolapk@sanba`，`CONFIG_VT=y` + `KVM` + cmdline 隔离）；源码含 **9 项 SD-Boot 补丁**（`#1–#5` @ `8dcf558cb`、`#6–#9` @ `8dddbad10`）+ KVM 线独立补丁（`8156faa45`，不计入 9 项），均已入内核仓库版本控制，详见 [kernel-patches/README.md](kernel-patches/README.md)。注意区分：**`#12` 是内核构建编号，9 项补丁是叠加在该构建源码上的修改集** |
-| **Android 13 ↔ Debian 12 双系统切换** | ✅ | 双端一键切换工具链（[boot-switch/README.md](boot-switch/README.md)），32 MiB 全量 SHA256 校验，Linux 侧已升级至内核 `#13`（`boot_linux.img` = `ec0a762b…`，Android 侧仍为 `#12` 系统）；**v1.2**：Android App 升级 Material Design 3（Gradle 构建，APK ~9.5 MiB）、Linux GTK3 界面文字重影修复 |
-| **Debian 12 (`bookworm`, `arm64`) + Phosh 0.24** | ✅ | 4090 MiB FAT32 兼容 ext4 rootfs（可用 ~1.8 GiB）、`phoc` 0.24 绑 A76 大核、XWayland、`squeekboard`、GNOME Settings 43.6、中英 Locale |
+| **内核与启动链** | ✅ | 自编内核构建 **`#13`**（`4.14.186-by-sanba-coolapk@sanba`，`CONFIG_VT=y` + `KVM` + `DRIVER_RENDER` + cmdline 隔离）；源码含 **10 项 SD-Boot 补丁**（`#1–#5` @ `8dcf558cb`、`#6–#9` @ `8dddbad10`、`#10` @ `d9c2c9222`）+ KVM 线独立补丁（`8156faa45`，不计入 10 项），均已入内核仓库版本控制，详见 [kernel-patches/README.md](kernel-patches/README.md)。ramdisk `init.c` 已改为非阻塞串口（`caa73d6`），**实机支持完全拔线冷启直达桌面** |
+| **Android 13 ↔ Debian 12 双系统切换** | ✅ | 双端一键切换工具链（[boot-switch/README.md](boot-switch/README.md)），32 MiB 全量 SHA256 校验，Linux 侧已升级至内核 `#13` + 非阻塞 `init.c`（`boot_linux.img` = `83657f74…`，Android 侧当前为 `#12` / v1.2）；**v1.2**：Android App 升级 Material Design 3（Gradle 构建，APK ~9.5 MiB）、Linux GTK3 界面文字重影修复 |
+| **Debian 12 (`bookworm`, `arm64`) + Phosh 0.24** | ✅ | 4090 MiB FAT32 兼容 ext4 rootfs（可用 ~1.2 GiB）、`phoc` 0.24 (`WLR_RENDERER=gles2`) 绑 A76 大核、XWayland、`squeekboard`、GNOME Settings 43.6、完整中英双向切换与简体中文化（`rmx-localed` + `AccountsService`，`073dbf2`） |
 | **显示、背光、DPMS 与多点触控** | ✅ | 原生 DRM/KMS 1080×2400 @60Hz、标准 `/sys/class/backlight/lcd-backlight` + 自动亮度、电源键真硬件 DSI 息屏/亮屏与长按关机菜单、Novatek 触屏全正常 |
 | **无线网络（Wi-Fi + 蓝牙 5.2 + USB RNDIS）** | ✅ | 2.4G/5G 80MHz Wi-Fi（NetworkManager，5 GHz 80 MHz 链路协商速率 390 Mbps，非 iperf 吞吐）、蓝牙 5.2（`/dev/stpbt` ↔ `/dev/vhci` + BlueZ + A2DP + `rmx-rfkill-daemon`）、USB RNDIS/串口共存 |
 | **音频（扬声器 / 麦克风 / 3.5mm 耳机 / 蓝牙）** | ✅ | ALSA UCM2（`mt6853-mt6359`）+ PipeWire/WirePlumber + `rmx-jack-daemon` 3/4 段耳机自动热切换 + `mpv` 热切换播放 |
 | **传感器、震动与手电筒** | ✅ | `rmx-sensor-proxy` 桥接 `/dev/hf_manager`（四方向自动旋转 + 环境光自动亮度 + 倾斜补偿指南针 + 距离传感器）、`feedbackd` 线性马达震动、MT6360 后置手电筒 |
 | **电源与电池** | ✅ | `oplus_charger.std_psy=1` 标准 Linux ABI + `upower` + `rmx-lowbatt-guard` 低电安全关机（深度休眠 S3 暂搁置） |
-| **GPU 3D 硬件加速 (Mali-G57)** | 🟢 | **Phase 2 完成**（2026-12-13，内核 `#13`）：补丁 `#10`（`d9c2c9222`）用 cmdline `rmx_drm_render=1` 按需开启 `DRIVER_RENDER`，`/dev/dri/renderD128` 已出现且 `rmx` 可读写；`phoc` 以 `WLR_RENDERER=gles2` 点亮并暴露 **`zwp_linux_dmabuf_v1`**(v4)。**fd 泄漏已修**（`gpu/zink_sync_shim/`，`phoc` fd 稳定、`vkcube` 连跑不报错）。**打开「设置」必崩已修**：根因是 `phoc` 缩略图渲染目标写死 `DRM_FORMAT_MOD_INVALID`，补丁 `gpu/patches/0003-phoc-linear-modifier-thumbnail.patch` 改用 LINEAR（真实 Phosh 下连开关 5 次 `phoc` 同一 PID，Graphics 显示 `zink Vulkan 1.3(Mali-G57 ...)`，截图 `gpu/test/phase2/p2_phosh_gles2_settings.png`）。**默认桌面已切为 `gles2`**，`start-phosh` 带启动回退 + **运行期**崩溃自动回退 `pixman` 守护（实测 SIGABRT 后 5 s 亮屏恢复）。详见 [gpu/README.md](gpu/README.md) §6 |
+| **GPU 3D 硬件加速 (Mali-G57)** | ✅ | **Phase 2 完成**（2026-12-13，内核 `#13`）：补丁 `#10`（`d9c2c9222`）用 cmdline `rmx_drm_render=1` 按需开启 `DRIVER_RENDER`，`/dev/dri/renderD128` 已出现且 `rmx` 可读写；`phoc` 以 `WLR_RENDERER=gles2` 点亮并暴露 **`zwp_linux_dmabuf_v1`**(v4)。**fd 泄漏已修**（`gpu/zink_sync_shim/`，`phoc` fd 稳定、`vkcube` 连跑不报错）。**打开「设置」必崩已修**：根因是 `phoc` 缩略图渲染目标写死 `DRM_FORMAT_MOD_INVALID`，补丁 `gpu/patches/0003-phoc-linear-modifier-thumbnail.patch` 改用 LINEAR（真实 Phosh 下连开关 5 次 `phoc` 同一 PID，Graphics 显示 `zink Vulkan 1.3(Mali-G57 ...)`，截图 `gpu/test/phase2/p2_phosh_gles2_settings.png`）。**默认桌面已切为 `gles2`**，`start-phosh` 带启动回退 + **运行期**崩溃自动回退 `pixman` 守护（实测 SIGABRT 后 5 s 亮屏恢复）。详见 [gpu/README.md](gpu/README.md) §6 |
 
 ---
 

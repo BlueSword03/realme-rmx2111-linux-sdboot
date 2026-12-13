@@ -2,7 +2,7 @@
 
 > **更新日期**：2026-12-13  
 > **目标设备**：realme V5（RMX2111 / MT6853 天玑 720 / 8 GB RAM / 1080×2400 90Hz LCD）  
-> **运行环境**：SD 卡无损双系统 · 内核 `4.14.186-by-sanba-coolapk@sanba #12`（`CONFIG_VT=y` + `KVM` + cmdline 隔离）· Debian 12 (`bookworm`, `arm64`, `glibc`) · Phosh 0.24 / `phoc` 0.24
+> **运行环境**：SD 卡无损双系统 · 内核 `4.14.186-by-sanba-coolapk@sanba #13`（`CONFIG_VT=y` + `KVM` + `DRIVER_RENDER` + cmdline 隔离）· Debian 12 (`bookworm`, `arm64`, `glibc`) · Mesa 25.0.7 (`bookworm-backports`) · Phosh 0.24 / `phoc` 0.24 (`WLR_RENDERER=gles2`)
 
 ---
 
@@ -12,16 +12,16 @@
 
 | 类别 | 硬件 / 子系统 | 状态 | 实现方式与实机验收结果 |
 |---|---|---|---|
-| **启动与存储** | **SD-Boot 无损启动** | ✅ | UFS 系统/数据分区零触碰；仅替换 `boot` 分区 ramdisk，经 `mmcblk0p1` 上 ext4 镜像 `switch_root` 启动。 |
-| | **Android 13 ↔ Debian 12 双端一键切换** | ✅ | [boot-switch/README.md](boot-switch/README.md)；Android 侧 APK + 快捷磁贴、Linux 侧桌面图标双向一键切换，32 MiB 刷前/刷后全量 SHA256 校验；**双端均已同步至内核 `#12`**（`755fa91b...`）。v1.2：Android App 升级 **MD3**（Material Design 3 + Gradle 构建），Linux 侧修复 **GTK3 文字重影**（`0c69817`）。 |
-| | **Rootfs 存储空间** | ✅ | 保持 FAT32（兼容 Android 10–17 零误弹格式化），无损扩容至 **4090 MiB**（可用 ~1.8 GiB，262,144 inodes），`e2fsck` 0 错误；[mkdebian.sh](sdboot/mkdebian.sh) 默认同步为 4090 MiB。 |
-| **显示与交互** | **LCD 显示输出 (1080×2400)** | ✅ | MTK DRM/KMS（`/dev/dri/card0`，含非 ION dma-buf PRIME 回退补丁）+ `phoc` 0.24 / `Phosh` 0.24（绑 A76 大核、禁动画优化）+ XWayland + `squeekboard` + GNOME Settings 43.6 + 中英 Locale。 |
+| **启动与存储** | **SD-Boot 无损启动** | ✅ | UFS 系统/数据分区零触碰；仅替换 `boot` 分区 ramdisk，经 `mmcblk0p1` 上 ext4 镜像 `switch_root` 启动。`init.c` 串口已改为 `O_NONBLOCK` + `poll` 非阻塞写（`caa73d6`），**实机确认完全不插 USB 线可直接冷启进桌面**，插线/热插拔时串口与 RNDIS 仍正常。 |
+| | **Android 13 ↔ Debian 12 双端一键切换** | ✅ | [boot-switch/README.md](boot-switch/README.md)；Android 侧 APK + 快捷磁贴、Linux 侧桌面图标双向一键切换，32 MiB 刷前/刷后全量 SHA256 校验；Linux 侧已升级至内核 `#13`（含非阻塞 `init.c`，`83657f74…`），Android 侧当前为 `#12` / v1.2（Material Design 3 + Gradle APK、Linux GTK3 文字重影修复 `0c69817`）。 |
+| | **Rootfs 存储空间** | ✅ | 保持 FAT32（兼容 Android 10–17 零误弹格式化），无损扩容至 **4090 MiB**（可用 ~1.2 GiB，262,144 inodes），`e2fsck` 0 错误；[mkdebian.sh](sdboot/mkdebian.sh) 默认同步为 4090 MiB。 |
+| **显示与交互** | **LCD 显示输出 (1080×2400)** | ✅ | MTK DRM/KMS（`/dev/dri/card0` + `/dev/dri/renderD128`）+ `phoc` 0.24 (`WLR_RENDERER=gles2`) / `Phosh` 0.24（绑 A76 大核）+ XWayland + `squeekboard` + GNOME Settings 43.6；已打通**完整中英双向切换与简体中文化**（`rmx-localed` + `AccountsService` + `rmx-locale-env` + Phosh/Mobile Settings 翻译补齐，`073dbf2`）。 |
 | | **四方向自动旋转 & 方向锁定** | ✅ | [rmx-sensor-proxy](sdboot/debian_src/sbin/rmx-sensor-proxy) 桥接 MTK `/dev/hf_manager`（`lsm6dsm`）至 `net.hadess.SensorProxy`；实测正竖/左横/右横/倒竖、横屏触控自动映射、下拉快捷栏锁定（锁定时自动停采硬件省电）全部正常。 |
 | | **硬件背光调节 + 自动亮度** | ✅ | 内核 `leds_mtk_disp.std_bl=1` 标准 `/sys/class/backlight/lcd-backlight`（0–4095）+ [rmx-brightness-daemon](sdboot/debian_src/sbin/rmx-brightness-daemon)（gamma 1.8、防滑黑保底、持久化）；联动「设置 → 电源 → 自动亮度」与环境光传感器平滑调光（支持手动偏置 + DPMS 息屏保护）。 |
 | | **硬件息屏 / 亮屏 (DSI DPMS)** | ✅ | 内核 `#12` `rmx_linux_dpms=1` + `backlight.c` 判空修复；电源键短按真正关闭 DSI/背光，唤醒后自动恢复背光与触控，无 panic。 |
 | | **多点触控屏 (Novatek NT36672C)** | ✅ | `/dev/input/event2` + [fix-touch-abs](sdboot/debian_src/sbin/fix-touch-abs) + [61-rmx2111-touch.rules](sdboot/debian_src/etc/udev/rules.d/61-rmx2111-touch.rules)；单点/多点触控、旋转坐标对齐、息屏唤醒恢复均正常。 |
 | | **实体按键（电源/音量）** | ✅ | `/dev/input/event1`（`mtk-kpd`）；电源键短按亮息屏、长按 ≥1s 经 [rmx-session-daemon](sdboot/debian_src/sbin/rmx-session-daemon) 弹出 Phosh 原生关机/重启对话框（`elogind` + `polkitd`）；音量键原生调节 PipeWire 音量。 |
-| | **GPU 3D 硬件加速 (Mali-G57 MC3)** | 🟢 | `/dev/mali0`（`mali valhall r32p1-01eac0`，JM ABI `11.31`）在线；开源 `malisx2` 0.7.0 提供 Vulkan 1.3（`1.3.368`）。**Phase 2 已完成**（2026-12-13，内核 `#13`，详见 [gpu/README.md](gpu/README.md)）：补丁 `#10`（`d9c2c9222`）用 cmdline `rmx_drm_render=1` 按需开启 `DRIVER_RENDER`，`/dev/dri/renderD128` 已出现且 `rmx` 可读写；`phoc` 以 `WLR_RENDERER=gles2` 点亮并暴露 **`zwp_linux_dmabuf_v1`**(v4)；`glmark2-es2-wayland` 完整 27 场景（`GL_RENDERER=zink Vulkan 1.3(Mali-G57)`，1080×2400 上屏），本轮复跑 **Score 214**。**fd 泄漏已修复**：根因是 Mesa 25.0.7 zink 在 `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` 返回 `ENOTTY` 的错误分支漏 `close(fd)`（MTK 4.14 内核未实现该 ioctl），用户态 `gpu/zink_sync_shim/librmx_dmabuf_sync.so` 填掉该 ioctl；`phoc` fd 从修复前 `53→1020` 变为 `50→55→57` 且不随帧数增长，`vkcube-wayland` 连跑 5 次 `Too many open files`=0。设置页 Graphics 已能显示 `zink Vulkan 1.3(Mali-G57 ...)`（`rmx-session-daemon` 补 `org.gnome.SessionManager.Renderer`）。**点开「设置」必崩的最后一个 bug 也已修复**：根因是 `phoc` 缩略图渲染目标写死 `DRM_FORMAT_MOD_INVALID`，malisx2 只支持 LINEAR 且 zink 的 INVALID↔LINEAR 白名单不含 `ARM_PROPRIETARY`，导致 `eglCreateImageKHR` 失败 → `wlr_renderer_clear` 断言 `SIGABRT`；补丁 `gpu/patches/0003-phoc-linear-modifier-thumbnail.patch` 改用 LINEAR 并检查缓冲绑定（详见 [gpu/README.md](gpu/README.md) §6.10）。**默认桌面已切为 `gles2`**：真实 Phosh 下连开关「设置 → 关于」5 次 `phoc` 同一 PID、`DRI3=0`、`assert=0`；`start-phosh` 另带**运行期**守护（任何时刻异常退出 → 存 `/tmp/phoc-gles2-crash.log` → 自动切回 `pixman` 亮屏，实测 5 s），`pixman` 仍可一键回退。|
+| | **GPU 3D 硬件加速 (Mali-G57 MC3)** | ✅ | `/dev/mali0`（`mali valhall r32p1-01eac0`，JM ABI `11.31`）在线；开源 `malisx2` 0.7.0 提供 Vulkan 1.3（`1.3.368`）。**Phase 2 已完成**（2026-12-13，内核 `#13`，详见 [gpu/README.md](gpu/README.md)）：补丁 `#10`（`d9c2c9222`）用 cmdline `rmx_drm_render=1` 按需开启 `DRIVER_RENDER`，`/dev/dri/renderD128` 已出现且 `rmx` 可读写；`phoc` 以 `WLR_RENDERER=gles2` 点亮并暴露 **`zwp_linux_dmabuf_v1`**(v4)；`glmark2-es2-wayland` 完整 27 场景（`GL_RENDERER=zink Vulkan 1.3(Mali-G57)`，1080×2400 上屏），实测 Score 214–485。**fd 泄漏已修复**：根因是 Mesa 25.0.7 zink 在 `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` 返回 `ENOTTY` 的错误分支漏 `close(fd)`（MTK 4.14 内核未实现该 ioctl），用户态 `gpu/zink_sync_shim/librmx_dmabuf_sync.so` 填掉该 ioctl；`phoc` fd 从修复前 `53→1020` 变为 `50→55→57` 且不随帧数增长，`vkcube-wayland` 连跑 5 次 `Too many open files`=0。设置页 Graphics 已能显示 `zink Vulkan 1.3(Mali-G57 ...)`（`rmx-session-daemon` 补 `org.gnome.SessionManager.Renderer`）。**点开「设置」必崩的最后一个 bug 也已修复**：根因是 `phoc` 缩略图渲染目标写死 `DRM_FORMAT_MOD_INVALID`，补丁 `gpu/patches/0003-phoc-linear-modifier-thumbnail.patch` 改用 LINEAR 并检查缓冲绑定（详见 [gpu/README.md](gpu/README.md) §6.10）。**默认桌面已切为 `gles2`**：真实 Phosh 下连开关「设置 → 关于」5 次 `phoc` 同一 PID、`DRI3=0`、`assert=0`，实机动画流畅；`start-phosh` 另带**运行期**守护（任何时刻异常退出 → 存 `/tmp/phoc-gles2-crash.log` → 自动切回 `pixman` 亮屏，实测 5 s），`pixman` 仍可一键回退。|
 | | **硬件视频编解码 (V4L2 VCU)** | ⬜ | `/dev/video1..3` 节点存在但 VCU 固件与标准 V4L2 接口不匹配，当前 `mpv` 走软解 + `wlshm`。 |
 | **电源与电池** | **电量 / 电压 / 电流 / 充电状态** | ✅ | 内核 `oplus_charger.std_psy=1` 标准 Linux µV/µA/µAh ABI，`upower` 与 Phosh 顶栏准确显示电量、充放电状态（PD 3.0 15W 正常）。 |
 | | **低电量保护 / 安全关机重启** | ✅ | [rmx-lowbatt-guard](sdboot/debian_src/sbin/rmx-lowbatt-guard)（未充电 ≤3% 连续 30s 自动 `sync && poweroff` 防损 SD 卡 ext4）+ `elogind` (`CanPowerOff=yes`, `CanReboot=yes`)。 |
@@ -60,7 +60,8 @@
 | [rmx-lowbatt-guard](sdboot/debian_src/sbin/rmx-lowbatt-guard) | `/init` / `root` | 低电量（≤3% 放电 30s）安全关机保护 |
 | [start-phosh](sdboot/debian_src/sbin/start-phosh) | `/init` / `root` → `rmx` | 拉起 `seatd`、`phoc`、`Phosh`、`squeekboard`、PipeWire/WirePlumber 与全部会话级守护进程 |
 | [rmx-brightness-daemon](sdboot/debian_src/sbin/rmx-brightness-daemon) | Phosh 会话 / `rmx` | 提供 `org.gnome.SettingsDaemon.Power.Screen`（手动亮度滑块 + 环境光自动亮度调节） |
-| [rmx-session-daemon](sdboot/debian_src/sbin/rmx-session-daemon) | Phosh 会话 / `rmx` | 提供 `org.gnome.SessionManager`、电源键长按关机菜单与 `elogind` 关机/重启桥接 |
+| [rmx-session-daemon](sdboot/debian_src/sbin/rmx-session-daemon) | Phosh 会话 / `rmx` | 提供 `org.gnome.SessionManager`（含 `Renderer` GPU 型号属性）、电源键长按关机菜单与 `elogind` 关机/重启/会话重启桥接 |
+| [rmx-localed](sdboot/debian_src/sbin/rmx-localed) + [rmx-locale-env](sdboot/debian_src/sbin/rmx-locale-env) | System D-Bus / `start-phosh` | 提供最小 `org.freedesktop.locale1` 与动态 `LANG`/`LANGUAGE` 解析（支持设置页中英双向切换并持久化） |
 | [rmx-rfkill-daemon](sdboot/debian_src/sbin/rmx-rfkill-daemon) | Phosh 会话 / `rmx` | 提供 `org.gnome.SettingsDaemon.Rfkill`，联动 BlueZ 与 NetworkManager 蓝牙/飞行模式开关 |
 | [rmx-jack-daemon](sdboot/debian_src/sbin/rmx-jack-daemon) | Phosh 会话 / `rmx` | 监听 `ACCDET` 3/4 段耳机插拔事件并自动切换 PipeWire 音频输出路由 |
 | [rmx-torch](sdboot/debian_src/sbin/rmx-torch) | 按需 / `rmx` | 控制 `/dev/flashlight` 手电筒常亮/关闭（驻留持有 fd 防止内核 `release` 自动熄灭） |
@@ -129,12 +130,6 @@
 - **打开「设置」导致 `phoc` 崩溃 —— 已修复**（`phoc` 缩略图 LINEAR 补丁，见 [gpu/README.md](gpu/README.md) §6.10），真实 Phosh `gles2` 下连开关 5 次不再崩；
 - **运行期崩溃自动回退**：`start-phosh` 在 `gles2` 桌面点亮后常驻 `__guard`，任何时刻 `phoc` 异常退出都会保存 `/tmp/phoc-gles2-crash.log` 并自动切回 `pixman` 亮屏（实测 SIGABRT 后 5 s）；
 - **默认桌面：`gles2`**（已修好且带运行期守护）；`pixman` 仍可一键回退（`start-phosh pixman`）。
-
->
-> **Mesa 前置已就绪**：system Mesa 已是 `bookworm-backports` 25.0.7，
-> 原 22.3.6 的 `eglMakeCurrent(window)` 段错误已实测消除（`glmark2-es2-wayland`
-> exit 139 → 0），`rmx_zink_layer` 无需改动。Phase 2 只剩内核 `DRIVER_RENDER`
-> 与 `phoc gles2` 两步，详见 [gpu/mesa/README.md](gpu/mesa/README.md)。
 
 **Phase 3（应用生态验证）**
 - 验证浏览器 WebGL、`mpv --gpu-context=wayland` 硬件缩放与原生 Vulkan 应用。
