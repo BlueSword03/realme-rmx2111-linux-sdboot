@@ -41,6 +41,7 @@
 #include <linux/loop.h>
 #include <sys/ioctl.h>
 #include <termios.h>
+#include <poll.h>
 
 /* ==================== 极简 8x8 字模 ==================== */
 /* 只含 A-Z 0-9 和常用符号，够打日志 */
@@ -229,12 +230,58 @@ static int gui_mode(void) {
 #define LOGPATH   SDMNT "/miniinit.log"
 
 static int g_logfd = -1;
-static int g_usbfd = -1;    /* USB ACM 串口 (ttyGS0) */
+static int g_usbfd = -1;    /* USB ACM 串口 (ttyGS0)，永远是 O_NONBLOCK */
 static int g_line = 0;           /* framebuffer 当前行 */
 
 /* 串口 shell 启动后，主进程必须停止往 stdout/ttyGS0 写，
  * 否则日志会和 shell 的输入输出交错成乱码。 */
 static volatile int g_quiet_serial = 0;
+
+/* 串口交互 shell 是否已由后台 waiter 接管（MAP_SHARED，跨 fork 可见）。
+ * 一旦 shell 起来，init 就彻底停写 ttyGS0，避免和 shell 抢同一个 tty。 */
+static volatile int *g_serial_shell_active = NULL;
+
+/* ==================== 串口非阻塞写 ====================
+ * 血泪教训（不插 USB 线开机卡在串口初始化）：
+ *
+ *   内核 drivers/usb/gadget/function/u_serial.c 的 gs_write_room() 在
+ *   port->port_usb == NULL（主机从未对 /dev/ttyACM0 做 SET_CONFIGURATION）
+ *   时直接返回 0。此时 n_tty_write()（drivers/tty/n_tty.c，OPOST 路径会先
+ *   查 tty_write_room()）拿不到任何空间，又因为文件是阻塞打开，最终在
+ *   wait_woken(..., MAX_SCHEDULE_TIMEOUT) 里永久睡眠。
+ *
+ *   旧代码在 usb_serial_setup() 之后用 open(O_RDWR) 打开 /dev/ttyGS0，
+ *   随后每一条 logmsg() 都同步 write() 到它。插着线时主机持有 ACM，有
+ *   port_usb，写能排空；不插线时第一次 write 就永久阻塞，整条启动链卡死
+ *   在 “USB serial fd=N, logging enabled” 之后。
+ *
+ * 因此：串口 fd 一律 O_NONBLOCK，写前 poll(POLLOUT, 0)，写不进去就丢弃。
+ * 任何情况下都不允许串口阻塞启动流程。
+ */
+static int serial_write_nb(int fd, const char *buf, size_t n) {
+    if (fd < 0 || n == 0) return 0;
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = POLLOUT;
+    pfd.revents = 0;
+    if (poll(&pfd, 1, 0) <= 0) return 0;        /* 无主机 / 无空间：丢弃 */
+    if (!(pfd.revents & POLLOUT)) return 0;
+    ssize_t r = write(fd, buf, n);              /* O_NONBLOCK：绝不睡眠 */
+    if (r < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return 0;
+        return -1;                              /* ENODEV/EIO/EPIPE… */
+    }
+    return (int)r;
+}
+
+static int serial_host_attached(int fd) {
+    if (fd < 0) return 0;
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = POLLOUT;
+    pfd.revents = 0;
+    return poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLOUT);
+}
 
 static void logmsg(const char *fmt, ...) {
     char buf[256];
@@ -244,10 +291,15 @@ static void logmsg(const char *fmt, ...) {
     va_end(ap);
     if (n < 0) return;
 
-    /* 1) stdout —— shell 接管后静默，避免乱码 */
+    /* 1) stdout —— shell 接管后静默，避免乱码。
+     *    注意 stdout 可能被绑到 ttyGS0（switch_root 后的 console），
+     *    因此同样先 poll 再写：主机没打开 ACM 时 ttyGS0 的 write_room
+     *    恒为 0，直接 write() 会永久睡眠。 */
     if (!g_quiet_serial) {
-        write(1, buf, (size_t)n);
-        write(1, "\n", 1);
+        char line[300];
+        int ln = snprintf(line, sizeof(line), "%s\n", buf);
+        if (ln > 0 && serial_host_attached(1))
+            serial_write_nb(1, line, (size_t)ln);
     }
 
     /* 2) framebuffer（绿色字，黑底）。只在使用 framebuffer 的模式下画，
@@ -267,10 +319,15 @@ static void logmsg(const char *fmt, ...) {
         fsync(g_logfd);
     }
 
-    /* 4) USB 串口（若已就绪） */
-    if (g_usbfd >= 0) {
-        write(g_usbfd, buf, (size_t)n);
-        write(g_usbfd, "\n", 1);
+    /* 4) USB 串口（若已就绪）。非阻塞 + poll，主机不在时直接丢弃，
+     *    绝不阻塞启动流程；shell 接管后由 shell 独占该 tty。 */
+    if (g_usbfd >= 0 && !(g_serial_shell_active && *g_serial_shell_active)) {
+        char line[300];
+        int ln = snprintf(line, sizeof(line), "%s\n", buf);
+        if (ln > 0 && serial_write_nb(g_usbfd, line, (size_t)ln) < 0) {
+            /* 串口已不可用（拔线后 ENODEV 等）：关闭该日志通道，不再重试 */
+            g_usbfd = -1;
+        }
     }
 }
 
@@ -482,15 +539,18 @@ static int usb_serial_setup(void) {
     }
     logmsg("USB bound to %s", udc);
 
-    /* 9. 等待 ttyGS0 出现 */
-    for (int i = 0; i < 40; i++) {
+    /* 9. 等 ttyGS0 设备节点出现。
+     *    注意：这只是“字符设备节点被 tty 层注册”，与主机是否插着线、
+     *    是否打开 /dev/ttyACM0 完全无关；没有 UDC 时最多等 2s 就返回，
+     *    绝不阻塞启动。实测 UDC 绑定后节点立刻出现。 */
+    for (int i = 0; i < 20; i++) {
         if (exists("/dev/ttyGS0")) {
             logmsg("USB /dev/ttyGS0 ready");
             return 0;
         }
         usleep(100000);
     }
-    logmsg("USB ttyGS0 did NOT appear");
+    logmsg("USB ttyGS0 did NOT appear (continue without serial)");
     return -1;
 }
 
@@ -674,73 +734,118 @@ static void rndis_config_net(void) {
  */
 
 static int serial_shell(const char *tty) {
-    logmsg("SERIAL shell on %s", tty);
+    logmsg("SERIAL shell waiter on %s", tty);
 
-    /* 优先复用早期打开的 fd —— 它不依赖路径，chroot 后依然有效 */
-    int fd = -1;
-    if (g_usbfd >= 0) {
-        fd = g_usbfd;
-        logmsg("SERIAL reuse early fd=%d", fd);
-    } else {
-        fd = open(tty, O_RDWR | O_NOCTTY);
+    /* shell 是否已接管串口：必须跨 fork 可见，用 MAP_SHARED 匿名页 */
+    if (!g_serial_shell_active) {
+        void *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+                       MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        if (p != MAP_FAILED) {
+            g_serial_shell_active = (volatile int *)p;
+            *g_serial_shell_active = 0;
+        }
+    }
+
+    /* 取一个非阻塞 fd：既可以让 init 每行日志都“能写就写、写不进就丢”，
+     * 也可以作为 shell 出现前的探测句柄。O_NONBLOCK 是硬性要求，见上面
+     * serial_write_nb() 的注释。 */
+    int fd = g_usbfd;
+    if (fd < 0) {
+        fd = open(tty, O_RDWR | O_NOCTTY | O_NONBLOCK);
         if (fd < 0) {
             logmsg("SERIAL open %s FAIL errno=%d", tty, errno);
             return -1;
         }
+        g_usbfd = fd;
     }
 
-    /* 输出一段欢迎信息，确认串口通的 */
-    dprintf(fd,
-        "\r\n"
-        "==============================================\r\n"
-        " RMX2111 SD-Boot Linux\r\n"
-        " Root: / (SD card ext4, UFS untouched)\r\n"
-        "==============================================\r\n"
-        "\r\n");
-
+    /* 早期（ramdisk 阶段）就 fork 一个后台 waiter：
+     *   - 主机一直没插：poll 永远等不到 POLLOUT，waiter 只占一个睡眠进程，
+     *     PID 1 与 switch_root 完全不受影响（修复“不插线卡串口”）。
+     *   - 插着线：立刻拿到 POLLOUT，拉起 busybox sh。
+     *   - 开机后再热插线：waiter 一直在等，插上即出 shell。
+     *   - shell 因拔线退出：waiter 继续等下一次插线，自动重新给 shell。
+     * waiter 绝不阻塞父进程，父进程只 fork 后立即返回。 */
     pid_t pid = fork();
     if (pid < 0) {
         logmsg("SERIAL fork FAIL errno=%d", errno);
-        close(fd);
         return -1;
     }
 
     if (pid == 0) {
-        /* ---- 子进程：成为会话首进程，接管终端 ---- */
+        /* ---- 后台 waiter ---- */
         setsid();
+        for (;;) {
+            struct pollfd pfd;
+            pfd.fd = fd;
+            pfd.events = POLLOUT;
+            pfd.revents = 0;
+            int pr = poll(&pfd, 1, 500);
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                _exit(0);
+            }
+            if (pr == 0 || !(pfd.revents & POLLOUT)) {
+                if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                    /* 设备还在，只是没主机；继续等热插 */
+                }
+                continue;
+            }
 
-        /* 用传入的 fd（可能是 chroot 前打开的），不依赖路径 */
-        dup2(fd, 0);
-        dup2(fd, 1);
-        dup2(fd, 2);
-        if (fd > 2) close(fd);
-        ioctl(0, TIOCSCTTY, 0);
+            /* 主机已打开 ACM（SET_CONFIGURATION 完成），此时 tty 已 initialized，
+             * 用阻塞 fd 打开不会卡（CLOCAL 置位；若仍未就绪，下面还有看门狗）。 */
+            int sfd = open(tty, O_RDWR | O_NOCTTY);
+            if (sfd < 0) {
+                usleep(300000);
+                continue;
+            }
 
-        setenv("PATH", "/bin:/sbin:/usr/bin:/usr/sbin", 1);
-        setenv("HOME", "/root", 1);
-        setenv("TERM", "vt100", 1);
-        setenv("PS1", "\\w # ", 1);
-        setenv("SHELL", "/bin/sh", 1);
+            if (g_serial_shell_active) *g_serial_shell_active = 1;
 
-        /* 交互式 shell：-i 强制交互模式 */
-        execl("/bin/busybox", "sh", "-i", (char *)NULL);
-        /* 兜底：非交互 */
-        execl("/bin/busybox", "sh", (char *)NULL);
+            pid_t sh = fork();
+            if (sh == 0) {
+                setsid();
+                dup2(sfd, 0);
+                dup2(sfd, 1);
+                dup2(sfd, 2);
+                if (sfd > 2) close(sfd);
+                ioctl(0, TIOCSCTTY, 0);
 
-        _exit(127);
+                setenv("PATH", "/bin:/sbin:/usr/bin:/usr/sbin", 1);
+                setenv("HOME", "/root", 1);
+                setenv("TERM", "vt100", 1);
+                setenv("PS1", "\\w # ", 1);
+                setenv("SHELL", "/bin/sh", 1);
+
+                {
+                    static const char banner[] =
+                        "\r\n"
+                        "==============================================\r\n"
+                        " RMX2111 SD-Boot Linux\r\n"
+                        " Root: / (SD card ext4, UFS untouched)\r\n"
+                        "==============================================\r\n"
+                        "\r\n";
+                    (void)write(1, banner, sizeof(banner) - 1);
+                }
+
+                execl("/bin/busybox", "sh", "-i", (char *)NULL);
+                execl("/bin/busybox", "sh", (char *)NULL);
+                _exit(127);
+            }
+
+            if (sh > 0) {
+                int st = 0;
+                /* 等 shell 结束（正常 exit 或拔线 EIO/HUP）再回到等待态 */
+                waitpid(sh, &st, 0);
+            }
+            if (g_serial_shell_active) *g_serial_shell_active = 0;
+            close(sfd);          /* 释放阻塞 fd，只剩非阻塞探测 fd */
+            usleep(300000);
+        }
+        _exit(0);
     }
 
-    logmsg("SERIAL shell pid=%d started", pid);
-
-    /* 关键：shell 接管串口后，父进程必须彻底停止写串口。
-     * 1) g_usbfd = -1      —— 停掉 USB fd 通道
-     * 2) g_quiet_serial = 1 —— 停掉 stdout 通道（stdout 可能就是 ttyGS0）
-     * 两者缺一不可，否则日志和 shell 输出交错成乱码。
-     */
-    g_usbfd = -1;
-    g_quiet_serial = 1;
-    usleep(50000);   /* 等 shell 完成终端初始化 */
-
+    logmsg("SERIAL waiter pid=%d started (non-blocking)", pid);
     return 0;
 }
 
@@ -1014,12 +1119,16 @@ static int switch_root_to(const char *cand) {
 
     /* ==== 关键：如果 USB 串口可用，在串口上开交互 shell ====
      * 这比 exec init 更有用：屏幕无 VT，但串口可以交互。
-     * shell 作为 PID 1 的子进程运行，init 继续保活。
+     * serial_shell() 只 fork 一个后台 waiter，父进程立即返回，绝不阻塞；
+     * serial_ok 表示“此刻主机是否已经打开 ACM”（决定 busybox 路径是否
+     * 还需要 autorun 兜底），而不是“waiter 是否已启动”。
      */
     int serial_ok = 0;
     if (exists("/dev/ttyGS0")) {
-        serial_ok = (serial_shell("/dev/ttyGS0") == 0);
-        logmsg("SWITCH serial shell %d", serial_ok);
+        serial_ok = (serial_shell("/dev/ttyGS0") == 0) &&
+                    serial_host_attached(g_usbfd);
+        logmsg("SWITCH serial waiter up=%d host_attached=%d",
+               exists("/dev/ttyGS0") ? 1 : 0, serial_ok);
     } else {
         logmsg("SWITCH no /dev/ttyGS0, skip serial shell");
     }
@@ -1333,21 +1442,25 @@ int main(void) {
     /* ==== USB ACM 串口 ====
      * 这是解决 CONFIG_VT 缺失的关键：屏幕不能当终端，但 USB 可以。
      * 宿主机 /dev/ttyACM0 <-> 设备 /dev/ttyGS0
+     *
+     * 注意：O_NONBLOCK 是硬性要求。没有主机打开 /dev/ttyACM0 时，内核
+     * gs_write_room() 返回 0，阻塞写会永久睡眠（见 serial_write_nb 注释）。
      */
     logmsg("--- USB SERIAL ---");
     if (usb_serial_setup() == 0) {
-        g_usbfd = open("/dev/ttyGS0", O_RDWR | O_NOCTTY);
+        g_usbfd = open("/dev/ttyGS0", O_RDWR | O_NOCTTY | O_NONBLOCK);
         if (g_usbfd >= 0) {
-            logmsg("USB serial fd=%d, logging enabled", g_usbfd);
+            logmsg("USB serial fd=%d (nonblock), logging enabled", g_usbfd);
             /* 放宽 ttyGS0 权限，便于后续调试 */
             chmod("/dev/ttyGS0", 0666);
-            /* 告诉用户怎么连 */
-            dprintf(g_usbfd,
+            /* 告诉用户怎么连；主机没打开 ACM 时这行会被安全丢弃 */
+            static const char usb_banner[] =
                 "\r\n"
                 "=====================================\r\n"
                 " RMX2111 SD-Boot - USB Serial\r\n"
                 " Host: /dev/ttyACM0 @ 115200\r\n"
-                "=====================================\r\n");
+                "=====================================\r\n";
+            serial_write_nb(g_usbfd, usb_banner, sizeof(usb_banner) - 1);
         } else {
             logmsg("USB ttyGS0 open FAIL errno=%d", errno);
         }
