@@ -1,0 +1,5 @@
+# RMX2111 (MT6853) GPU / MTK ION access for the desktop user.
+# mali_kbase exposes /dev/mali0; legacy MTK 4.14 ION exposes /dev/ion.
+# Both are required by malisx2 + the rmx_zink_layer ION dma-buf path.
+KERNEL=="mali0", SUBSYSTEM=="misc", GROUP="video", MODE="0660"
+KERNEL=="ion",   SUBSYSTEM=="misc", GROUP="video", MODE="0660"

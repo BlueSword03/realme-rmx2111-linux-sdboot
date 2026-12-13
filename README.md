@@ -20,7 +20,7 @@ realme V5（RMX2111 / MT6853 / 天玑 720）的 **SD 卡无损双系统 Linux** 
 | **音频（扬声器 / 麦克风 / 3.5mm 耳机 / 蓝牙）** | ✅ | ALSA UCM2（`mt6853-mt6359`）+ PipeWire/WirePlumber + `rmx-jack-daemon` 3/4 段耳机自动热切换 + `mpv` 热切换播放 |
 | **传感器、震动与手电筒** | ✅ | `rmx-sensor-proxy` 桥接 `/dev/hf_manager`（四方向自动旋转 + 环境光自动亮度 + 倾斜补偿指南针 + 距离传感器）、`feedbackd` 线性马达震动、MT6360 后置手电筒 |
 | **电源与电池** | ✅ | `oplus_charger.std_psy=1` 标准 Linux ABI + `upower` + `rmx-lowbatt-guard` 低电安全关机（深度休眠 S3 暂搁置） |
-| **GPU 3D 硬件加速 (Mali-G57)** | 🟡 | **Phase 0 已实机通过**：`/dev/mali0` 返回 `11.31`，开源 `malisx2` 0.7.0 直连 `/dev/mali0` 跑通 Vulkan 1.3（`vkCmdFillBuffer` 写回 `0xCAFEBABE` 命中），闭源全志 `libmali` 已证伪；**Phase 1 宿主机产物已构建**（`rmx_zink_layer` + ION 版 `vulkan-wsi-layer`），待接机验收屏幕 3D 与 Phase 2 `phoc` 切 `gles2`；GPU 产物尚未入库，桌面当前仍走 Pixman/Cairo 软渲染（见 [HARDWARE_MATRIX.md](HARDWARE_MATRIX.md)） |
+| **GPU 3D 硬件加速 (Mali-G57)** | 🟡 | **Phase 0 已实机通过**：`/dev/mali0` 返回 `11.31`，开源 `malisx2` 0.7.0 直连 `/dev/mali0` 跑通 Vulkan 1.3。**Phase 1 实机验收部分通过（2026-12-13）**：`rmx_zink_layer` + ION 版 `vulkan-wsi-layer` 已部署，`VK_KHR_wayland_surface`/`VK_KHR_swapchain` 已暴露，ION dma-buf 零拷贝实测通过；Zink 以 `GL_RENDERER=zink (Mali-G57)` 渲染 3D 并**成功上屏**（1080×2400 实测 64–83 FPS）；**原生 `vkcube-wayland`/`glmark2-es2-wayland` 上屏被阻塞**（`phoc` 为 pixman 无 `zwp_linux_dmabuf_v1`，且内核 `mtk_drm` 缺 `DRIVER_RENDER` 无 render node）。产物与完整步骤已入库 [gpu/README.md](gpu/README.md)；桌面当前仍走 Pixman/Cairo 软渲染（见 [HARDWARE_MATRIX.md](HARDWARE_MATRIX.md)）|
 
 ---
 
@@ -53,6 +53,14 @@ linux_port-sdboot/
 │   ├── wmt-init.c              MT6853 CONSYS/WMT 初始化与 patch 守护进程
 │   ├── rndis-host.sh           宿主机 USB RNDIS 网卡配置脚本
 │   └── build/, out/            构建产物（不入库）
+├── gpu/                        GPU Phase 1：rmx_zink_layer + ION 版 vulkan-wsi-layer
+│   ├── README.md               拉取 / 编译 / 安装 / 实机验收数据与阻塞点
+│   ├── install.sh              一键安装（udev + 层 + ICD + zink-env）
+│   ├── rmx_zink_layer/         兼容层源码、manifest、exports.map、build.sh
+│   ├── vulkan-wsi-layer/       MTK ION 版构建脚本与上游拉取说明
+│   ├── patches/                wsialloc → /dev/ion 补丁
+│   ├── config/                 udev 规则、malisx2 ICD manifest
+│   └── test/                   ION / Vulkan 零拷贝 / 3D 上屏测试与截图
 ├── gfx/                        静态图形栈（Alpine 面板 / X11 桥接 / 16 个 WMT 固件 / 字体）
 └── archive/v1-known-good/      早期 v1 静态图形栈二进制基线快照（含 SHA256SUMS）
 ```
@@ -114,7 +122,7 @@ sudo /usr/local/sbin/boot-switch to-android
 | 手电筒 | MT6360 `/dev/flashlight`（关闭 fd 时内核自动熄灭，需由 `rmx-torch` 后台驻留持有 fd） |
 | 无线 | Wi-Fi `wmt-init` + `gen4m`；蓝牙 `/dev/stpbt` ↔ `/dev/vhci`（`rmx-bt-bridge`） |
 | 网络 | USB RNDIS `192.168.42.2`（`enx021122334466` / metric 1000）与 Wi-Fi（metric 600）共存 |
-| GPU | `/dev/mali0`（Mali-G57 MC3，`mali valhall r32p1-01eac0`，JM `11.31`）；Phase 0 已通过，Phase 1 宿主机构建完成待接机验收 |
+| GPU | `/dev/mali0`（Mali-G57 MC3，`mali valhall r32p1-01eac0`，JM `11.31`）；Phase 0 已通过；Phase 1 实机部分通过（Zink 3D 上屏 64–83 FPS；原生 WSI 上屏被 pixman/无 render node 阻塞），见 [gpu/README.md](gpu/README.md) |
 | 内存 | 7579 MB 总量 |
 
 ---

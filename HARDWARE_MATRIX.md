@@ -21,7 +21,7 @@
 | | **硬件息屏 / 亮屏 (DSI DPMS)** | ✅ | 内核 `#12` `rmx_linux_dpms=1` + `backlight.c` 判空修复；电源键短按真正关闭 DSI/背光，唤醒后自动恢复背光与触控，无 panic。 |
 | | **多点触控屏 (Novatek NT36672C)** | ✅ | `/dev/input/event2` + [fix-touch-abs](sdboot/debian_src/sbin/fix-touch-abs) + [61-rmx2111-touch.rules](sdboot/debian_src/etc/udev/rules.d/61-rmx2111-touch.rules)；单点/多点触控、旋转坐标对齐、息屏唤醒恢复均正常。 |
 | | **实体按键（电源/音量）** | ✅ | `/dev/input/event1`（`mtk-kpd`）；电源键短按亮息屏、长按 ≥1s 经 [rmx-session-daemon](sdboot/debian_src/sbin/rmx-session-daemon) 弹出 Phosh 原生关机/重启对话框（`elogind` + `polkitd`）；音量键原生调节 PipeWire 音量。 |
-| | **GPU 3D 硬件加速 (Mali-G57 MC3)** | 🟡 | `/dev/mali0`（`mali valhall r32p1-01eac0`，JM ABI `11.31`）内核驱动已在线；**Phase 0 实机通过**（`/dev/mali0` 返回 `11.31`，闭源全志 `libmali` 已证伪，开源 `malisx2` 0.7.0 直连 `/dev/mali0` 跑通 Vulkan 1.3，`vkCmdFillBuffer` 写回 `0xCAFEBABE` 命中）；**Phase 1 宿主机产物已构建**（`rmx_zink_layer` + ION 版 `vulkan-wsi-layer`）。底层 Vulkan 通路已通，待接机验收屏幕 3D 与 Phase 2 `phoc` 切 `gles2`；上述 GPU 产物尚未入库，当前桌面仍走 Pixman/Cairo 软件渲染（详见下方第三节）。 |
+| | **GPU 3D 硬件加速 (Mali-G57 MC3)** | 🟡 | `/dev/mali0`（`mali valhall r32p1-01eac0`，JM ABI `11.31`）内核驱动已在线。**Phase 0 实机通过**：`/dev/mali0` 返回 `11.31`，闭源全志 `libmali` 已证伪，开源 `malisx2` 0.7.0 直连 `/dev/mali0` 跑通 Vulkan 1.3（`vkCmdFillBuffer` 写回 `0xCAFEBABE` 命中）。**Phase 1 实机验收部分通过**（2026-12-13，详见 [gpu/README.md](gpu/README.md)）：`rmx_zink_layer` + ION 版 `vulkan-wsi-layer` 已部署，`VK_KHR_wayland_surface`(rev 6) / `VK_KHR_swapchain`(rev 70) 已暴露，ION dma-buf 导出→导入零拷贝实测通过（`/dmabuf:` + 别名命中），Zink 在真机上以 `GL_RENDERER=zink (Mali-G57)` 渲染带光照 3D 立方体并**成功上屏**（1080×2400 实测 64–83 FPS，截图见 `gpu/test/`）；**但原生 `vkcube-wayland` / `glmark2-es2-wayland` 上屏被卡**：当前 `phoc` 为 `WLR_RENDERER=pixman` 不提供 `zwp_linux_dmabuf_v1`，且内核 `mtk_drm` 未声明 `DRIVER_RENDER`（无 `/dev/dri/renderD128`）。两者均属 Phase 2 前置条件，当前桌面仍走 Pixman/Cairo 软渲染。 |
 | | **硬件视频编解码 (V4L2 VCU)** | ⬜ | `/dev/video1..3` 节点存在但 VCU 固件与标准 V4L2 接口不匹配，当前 `mpv` 走软解 + `wlshm`。 |
 | **电源与电池** | **电量 / 电压 / 电流 / 充电状态** | ✅ | 内核 `oplus_charger.std_psy=1` 标准 Linux µV/µA/µAh ABI，`upower` 与 Phosh 顶栏准确显示电量、充放电状态（PD 3.0 15W 正常）。 |
 | | **低电量保护 / 安全关机重启** | ✅ | [rmx-lowbatt-guard](sdboot/debian_src/sbin/rmx-lowbatt-guard)（未充电 ≤3% 连续 30s 自动 `sync && poweroff` 防损 SD 卡 ext4）+ `elogind` (`CanPowerOff=yes`, `CanReboot=yes`)。 |
@@ -71,7 +71,7 @@
 
 ### 优先级 1：GPU 3D 硬件加速（Mali-G57 MC3 · `mali valhall r32p1`）— 实机进度
 
-本机内核驱动 `/dev/mali0`（`r32p1-01eac0`，Job Manager `MALI_USE_CSF=0`，JM ABI `11.31`）与 `/dev/dri/card0`（`mtk_drm`）均已在线，运行 **Debian 12 `glibc` aarch64**。实测记录见宿主工作区 `agent-session/lody/agy/sdboot-0008.md`（不在本仓库内）。
+本机内核驱动 `/dev/mali0`（`r32p1-01eac0`，Job Manager `MALI_USE_CSF=0`，JM ABI `11.31`）与 `/dev/dri/card0`（`mtk_drm`）均已在线，运行 **Debian 12 `glibc` aarch64**。Phase 0 实测记录见宿主工作区 `agent-session/lody/agy/sdboot-0008.md`（不在本仓库内）；**Phase 1 的源码、脚本、实测数据与截图已入库到 [gpu/](gpu/README.md)**。
 
 **Phase 0（底层可行性验证）：✅ 已实机通过**
 - `/dev/mali0` `KBASE_IOCTL_VERSION_CHECK` 返回 **`11.31`**，`kctx` 创建正常，`GET_GPUPROPS` 识别 `0x9093 r0p0`（Mali-G57 MC3 三核），全程 `dmesg` 零报错；
@@ -79,14 +79,37 @@
 - **闭源全志 `libmali`（`libmali.so.0.32.0`，Allwinner A523）已证伪**：硬编码校验 `0x9001 r0p1` 拒绝本机 `0x9093 r0p0`，且依赖 Linux 5.6+ `/dev/dma_heap`，与 MTK 4.14 私有 72 字节 `base_jd_atom`（带 `frame_nr`）不兼容；
 - **开源 `bmdhacks/malisx2` v0.7.0 直连 `/dev/mali0` 跑通 Vulkan 1.3**（`1.3.368` + 89 扩展，含 `VK_EXT_external_memory_dma_buf` / `VK_EXT_image_drm_format_modifier` / `VK_KHR_dynamic_rendering`）：`vkCmdFillBuffer` GPU 任务 `vkQueueSubmit=0`、`vkQueueWaitIdle=0`，硬件写回校验 **`0xCAFEBABE` 命中**，`dmesg` 零警告。
 
-**Phase 1（宿主机构建）：✅ 宿主机产物已构建，⏳ 待接机验收**
-- 自研轻量 Vulkan 兼容层 **`rmx_zink_layer`**（`libVkLayer_rmx_zink.so`，70 KB，`GLIBC_2.17`）：补齐 Zink 所需扩展并回退经典 `VkRenderPass`，栈上局部重写 `pNext`，内置 MTK `/dev/ion` 分配与 `OPAQUE_FD → DMA_BUF_BIT_EXT` 映射；宿主机实测 Zink 在 `256×256` FBO 稳定跑出像素级精确的红底绿三角形（约 30,000 FPS）；
-- **ION 版 `vulkan-wsi-layer`**（`vulkan-wsi-layer-mtk-ion.tar.gz`，171 KB）：将 Arm MIT 上游的 `wsialloc` 从 Linux 5.6+ `/dev/dma_heap` 改写为 MTK 4.14 `/dev/ion`（`ION_HEAP_TYPE_MULTIMEDIA`），用于提供原生 `VK_KHR_wayland_surface`；
-- 关键结论：MTK 4.14 `mali_kbase` 拒绝导入 DRM dumb 的 dma-buf（`can not import dmabuf from another exporter`），**只接受 `/dev/ion` 分配的 dma-buf**，而 `mtk_drm` 原生同样走 ION，两端可零拷贝闭环；
-- **待办**：① 手机端安装上述产物并接机验收屏幕 3D（`vkcube-wayland` / `glmark2-es2-wayland`）；② 进入 **Phase 2**：将 [start-phosh](sdboot/debian_src/sbin/start-phosh) 的 `WLR_RENDERER=pixman` 切为 `gles2`（保留一键回退）；③ **上述 GPU 产物（`rmx_zink_layer` / ION 版 `vulkan-wsi-layer` 源码包）目前仍在宿主机 scratch，尚未入库**。
+**Phase 1（实机部署 + 编译 + 屏幕 3D 验收）：🟡 部分通过（2026-12-13）**
 
-**Phase 2（合成器切换，下一步）**
-- 将 [start-phosh](sdboot/debian_src/sbin/start-phosh) 从 `WLR_RENDERER=pixman` 切换至 `gles2`（并保留一键回退 `pixman` 开关），验收桌面流畅度、横竖屏旋转、DPMS 亮息屏与发热功耗。
+完整步骤、命令与原始日志见 **[gpu/README.md](gpu/README.md)**；源码、补丁与构建脚本已入库到 `gpu/`。
+
+*已通过：*
+- **节点权限**：新增 [70-rmx-gpu.rules](gpu/config/udev/70-rmx-gpu.rules)，`/dev/mali0` 与 `/dev/ion` 由 `0600 root:root` 改为 `0660 root:video`，`rmx` 用户实测可读写；
+- **驱动加载**：`malisx2` 0.7.0 识别 `deviceName=Mali-G57`、`driverInfo=v1.r44p1-malisx2.0.7.0.s564adafc16b0`、`apiVersion=1.3.368`，内核探测日志确认 72 字节 atom / JM UK `11.31` 被接受；
+- **兼容层**：`libVkLayer_rmx_zink.so`（71 592 B，`GLIBC_2.17`）作为隐式层正常加载，`vulkaninfo` 列出 `VK_LAYER_RMX_zink_compat`；
+- **ION 零拷贝**：`vkAllocateMemory(EXPORT, DMA_BUF)` → 层内 `ION_IOC_ALLOC`+`ION_IOC_SHARE` → `vkGetMemoryFdKHR` 返回 fd（`/proc/self/fd/N -> /dmabuf:`）→ 该 fd 再 import 成第二块 `VkDeviceMemory`，`memset` 写入经导入内存可读回（`5a 5a 5a 5a`），**别名成立**；`MULTIMEDIA(1<<10)` 与 `SYSTEM(1<<0)` 两个 heap 均验证通过；
+- **WSI 层编译安装**：`vulkan-wsi-layer` + MTK ION 补丁在手机上用 `cmake -G Ninja` **原生编译成功**（gcc 12.2，`-DCMAKE_C_FLAGS=-Wno-error=maybe-uninitialized`，Vulkan 头文件需 1.4.357），产物 `libVkLayer_window_system_integration.so`（355 640 B）装入 `/usr/local/lib/`；
+- **扩展暴露**：`vulkaninfo` 确认出现 **`VK_KHR_wayland_surface` rev 6** 与 **`VK_KHR_swapchain` rev 70**（含 `swapchain_maintenance1` / `swapchain_mutable_format`）；
+- **Zink 3D 上屏**：真机 `GL_VENDOR=Collabora Ltd`、`GL_RENDERER=zink (Mali-G57)`、`GL_VERSION=OpenGL ES 2.0 Mesa 22.3.6`；带光照旋转立方体经 `wl_shm` 提交到运行中的 Phosh，1080×2400 实测 **64–83 FPS**（`wl_shm` 双拷贝开销已含），`GL_ERROR=0`，截图 `gpu/test/screenshot-phase1-zink3d.png`；
+- **稳定性**：全程 `dmesg` 无 `import ion handle failed`、无 `GPU fault`/`Page fault`、无 `kbase` 报错、无 `panic`/`Oops`；`phoc` 未重启，桌面全程可用。
+
+*被阻塞（如实记录，非静默失败）：*
+- **`vkcube-wayland`**：`demo_create_surface` 断言失败（`vkCreateWaylandSurfaceKHR` 返回 `-1` / `VK_ERROR_OUT_OF_HOST_MEMORY`）。用 Debug 版 WSI 层定位到 `wsi/wayland/surface.cpp:261: Failed to obtain zwp_linux_dma_buf_v1 interface.`；
+- **`glmark2-es2-wayland`**：SIGSEGV（同源，窗口 surface 路径）。`llvmpipe` 对照可正常跑，`--off-screen` 亦崩，说明是 zink 的 Wayland window 后端问题；
+- **根因 1**：运行中的 `phoc` 用 `WLR_RENDERER=pixman`，`wayland-info` 的 39 个全局里**没有** `zwp_linux_dmabuf_v1` / `zwp_linux_surface_synchronization_v1`；
+- **根因 2**：内核 `mtk_drm_driver.driver_features` **缺 `DRIVER_RENDER`**（`DRIVER_MODESET|DRIVER_GEM|DRIVER_PRIME|DRIVER_ATOMIC`），因此只有 `/dev/dri/card0`、**无 `/dev/dri/renderD128`**，wlroots GLES2 后端直接报 `Failed to find any DRM render node`；
+- **根因 3**：Mesa 22.3 zink 在 EGL window surface 的 `eglMakeCurrent` 处段错误（`ldr w2, [x0, #8]`，`x0=NULL`），surfaceless/pbuffer 路径却完全正常；
+- 按任务要求**未**本轮切换运行中的 `phoc` 到 `gles2`（且根因 2 未解前切了也起不来）。
+
+**Phase 2（合成器切换，下一步）：⏳ 未开始**
+前置条件（按顺序，缺一不可）：
+1. 内核 `mtk_drm_driver.driver_features` 增加 `DRIVER_RENDER`，使 `/dev/dri/renderD128` 出现（需重编内核并重启，保留旧 `boot_linux.img` 一键回退）；
+2. 验证 `eglinfo -B` / `cage` / `weston --use-gl` 能创建 GLES2 渲染器；
+3. 再将 [start-phosh](sdboot/debian_src/sbin/start-phosh) 从 `WLR_RENDERER=pixman` 切换至 `gles2`（保留 `RMX_RENDERER=pixman` 回退开关）；
+4. 最终验收 `vkcube-wayland` / `glmark2-es2-wayland`、桌面流畅度、横竖屏旋转、DPMS 亮息屏与发热功耗。
+
+> 注意：第 3 步单独做没有意义——本轮已实测 wlroots 在无 render node 时直接
+> `Unable to create the wlroots renderer`，`phoc` 起不来。
 
 **Phase 3（应用生态验证）**
 - 验证浏览器 WebGL、`mpv --gpu-context=wayland` 硬件缩放与原生 Vulkan 应用。

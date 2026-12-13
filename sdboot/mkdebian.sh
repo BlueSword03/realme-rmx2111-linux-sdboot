@@ -155,7 +155,16 @@ overlay() {
     if [[ -n "${DEFAULT_DISPLAY_MODE:-}" ]]; then
         printf '%s\n' "$DEFAULT_DISPLAY_MODE" > "$RFS/etc/display-mode"
     fi
-    for rule in 61-rmx2111-touch.rules 90-rmx-backlight.rules 91-rmx-vibrator.rules 92-rmx-flashlight.rules; do
+    # GPU Phase 1 运行时配置（opt-in，不改变当前 pixman 桌面）：
+    #   zink-env.sh（Mesa Zink/malisx2 环境）、ICD/layer manifest 副本、
+    #   udev 规则副本，供用户按需安装或手工 source。
+    if [[ -d "$DSRC/usr/local/share/rmx-gpu" ]]; then
+        mkdir -p "$RFS/usr/local/share/rmx-gpu"
+        install -m 0644 "$DSRC/usr/local/share/rmx-gpu/"*.json "$RFS/usr/local/share/rmx-gpu/" 2>/dev/null || true
+        install -m 0644 "$DSRC/usr/local/share/rmx-gpu/"*.rules "$RFS/usr/local/share/rmx-gpu/" 2>/dev/null || true
+        install -m 0755 "$DSRC/usr/local/share/rmx-gpu/zink-env.sh" "$RFS/usr/local/share/rmx-gpu/zink-env.sh"
+    fi
+    for rule in 61-rmx2111-touch.rules 70-rmx-gpu.rules 90-rmx-backlight.rules 91-rmx-vibrator.rules 92-rmx-flashlight.rules; do
         if [[ -f "$DSRC/etc/udev/rules.d/$rule" ]]; then
             mkdir -p "$RFS/etc/udev/rules.d"
             install -m 0644 "$DSRC/etc/udev/rules.d/$rule" "$RFS/etc/udev/rules.d/$rule"

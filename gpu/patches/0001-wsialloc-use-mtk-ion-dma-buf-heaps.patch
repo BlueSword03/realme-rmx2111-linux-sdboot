@@ -1,0 +1,203 @@
+diff --git a/util/wsialloc/wsialloc_dma_buf_heaps.c b/util/wsialloc/wsialloc_dma_buf_heaps.c
+index 5339166..09c614a 100644
+--- a/util/wsialloc/wsialloc_dma_buf_heaps.c
++++ b/util/wsialloc/wsialloc_dma_buf_heaps.c
+@@ -1,25 +1,8 @@
+ /*
+  * Copyright (c) 2024-2025 Arm Limited.
++ * Modified for MediaTek MT6853 Linux 4.14 legacy /dev/ion (ION_HEAP_TYPE_MULTIMEDIA / SYSTEM).
+  *
+  * SPDX-License-Identifier: MIT
+- *
+- * Permission is hereby granted, free of charge, to any person obtaining a copy
+- * of this software and associated documentation files (the "Software"), to
+- * deal in the Software without restriction, including without limitation the
+- * rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+- * sell copies of the Software, and to permit persons to whom the Software is
+- * furnished to do so, subject to the following conditions:
+- *
+- * The above copyright notice and this permission notice shall be included in all
+- * copies or substantial portions of the Software.
+- *
+- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+- * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+- * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+- * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+- * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+- * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+- * SOFTWARE.
+  */
+ 
+ #include "wsialloc.h"
+@@ -36,36 +19,44 @@
+ #include <sys/types.h>
+ #include <sys/mman.h>
+ #include <unistd.h>
+-#include <linux/dma-heap.h>
+ 
+-/**
+- * @brief Version of the wsialloc interface we are implementing in this file.
+- *
+- * This should only be increased when this implementation is updated to match newer versions of wsialloc.h.
+- */
+ #define WSIALLOC_IMPLEMENTATION_VERSION 3
+ 
+-/* Ensure we are implementing the wsialloc version matching the wsialloc.h header we are using. */
+ #if WSIALLOC_IMPLEMENTATION_VERSION != WSIALLOC_INTERFACE_VERSION
+ #error "Version mismatch between wsialloc implementation and interface version"
+ #endif
+ 
+ const uint32_t WSIALLOC_IMPLEMENTATION_VERSION_SYMBOL = WSIALLOC_IMPLEMENTATION_VERSION;
+ 
+-/* Some string may contain commas, setting the macro as variadic */
+-#define STR_EXPAND(tok...) #tok
+-#define STR(tok) STR_EXPAND(tok)
++/* Legacy MTK 4.14 ION handle ABI (drivers/staging/android/uapi/ion.h) */
++struct mtk_ion_allocation_data
++{
++   size_t len;
++   size_t align;
++   unsigned int heap_id_mask;
++   unsigned int flags;
++   int handle;
++};
++
++struct mtk_ion_fd_data
++{
++   int handle;
++   int fd;
++};
++
++struct mtk_ion_handle_data
++{
++   int handle;
++};
++
++#define MTK_ION_IOC_MAGIC 'I'
++#define MTK_ION_IOC_ALLOC _IOWR(MTK_ION_IOC_MAGIC, 0, struct mtk_ion_allocation_data)
++#define MTK_ION_IOC_FREE  _IOWR(MTK_ION_IOC_MAGIC, 1, struct mtk_ion_handle_data)
++#define MTK_ION_IOC_SHARE _IOWR(MTK_ION_IOC_MAGIC, 4, struct mtk_ion_fd_data)
+ 
+ struct wsialloc_allocator
+ {
+-   /* File descriptor for a DMA-BUF heap for allocating memory accessible to
+-    * the windowing system (display, compositor, etc.)
+-    */
+    int memory_fd;
+-
+-   /* File descriptor for a DMA-BUF heap for allocating protected memory
+-    * accessible to the windowing system.
+-    */
+    int protected_fd;
+ };
+ 
+@@ -74,18 +65,53 @@ static int allocate(int fd, uint64_t size)
+    assert(size > 0);
+    assert(fd != -1);
+ 
+-   struct dma_heap_allocation_data heap_data = {
+-      .len = size,
+-      .fd_flags = O_RDWR | O_CLOEXEC,
+-   };
++   uint64_t aligned = (size + 4095ull) & ~4095ull;
++   if (aligned == 0)
++   {
++      aligned = 4096ull;
++   }
+ 
+-   int ret = ioctl(fd, DMA_HEAP_IOCTL_ALLOC, &heap_data);
+-   if (ret != 0)
++   /* Prefer MTK MULTIMEDIA heap (1<<10) which both mali_kbase and mtk_drm accept;
++    * fallback to SYSTEM heap (1<<0). */
++   static const unsigned int heap_masks[2] = { 1u << 10, 1u << 0 };
++   int last_err = -ENOMEM;
++
++   for (size_t i = 0; i < 2; i++)
+    {
+-      return -errno;
++      struct mtk_ion_allocation_data alloc_data = {
++         .len = (size_t)aligned,
++         .align = 4096,
++         .heap_id_mask = heap_masks[i],
++         .flags = 0,
++         .handle = -1,
++      };
++
++      if (ioctl(fd, MTK_ION_IOC_ALLOC, &alloc_data) != 0)
++      {
++         last_err = -errno;
++         continue;
++      }
++
++      struct mtk_ion_fd_data fd_data = {
++         .handle = alloc_data.handle,
++         .fd = -1,
++      };
++      int share_rc = ioctl(fd, MTK_ION_IOC_SHARE, &fd_data);
++      int share_err = errno;
++
++      struct mtk_ion_handle_data free_data = { .handle = alloc_data.handle };
++      (void)ioctl(fd, MTK_ION_IOC_FREE, &free_data);
++
++      if (share_rc != 0 || fd_data.fd < 0)
++      {
++         last_err = (share_rc != 0) ? -share_err : -ENOMEM;
++         continue;
++      }
++
++      return fd_data.fd;
+    }
+-   assert(heap_data.fd > 0);
+-   return (int)heap_data.fd;
++
++   return last_err;
+ }
+ 
+ static int dma_allocate(const wsialloc_allocator *allocator, const wsialloc_allocate_info *info, uint64_t size)
+@@ -94,8 +120,6 @@ static int dma_allocate(const wsialloc_allocator *allocator, const wsialloc_allo
+    assert(info != NULL);
+    assert(size > 0);
+ 
+-   /* The only error that can be encountered on allocations is lack of resources. Other parameter validation and
+-    * support checks are done on format selection. */
+    int alloc_fd = allocator->memory_fd;
+    if (info->flags & WSIALLOC_ALLOCATE_PROTECTED)
+    {
+@@ -103,7 +127,6 @@ static int dma_allocate(const wsialloc_allocator *allocator, const wsialloc_allo
+    }
+    if (alloc_fd < 0)
+    {
+-      assert(false);
+       return -1;
+    }
+ 
+@@ -114,22 +137,22 @@ wsialloc_error wsialloc_new(wsialloc_allocator **allocator)
+ {
+    assert(allocator != NULL);
+ 
+-   wsialloc_allocator *dma_buf_heaps = malloc(sizeof(*dma_buf_heaps));
+-   if (NULL == dma_buf_heaps)
++   wsialloc_allocator *ion_alloc = malloc(sizeof(*ion_alloc));
++   if (NULL == ion_alloc)
+    {
+       return WSIALLOC_ERROR_NO_RESOURCE;
+    }
+ 
+-   dma_buf_heaps->memory_fd = open("/dev/dma_heap/" STR(WSIALLOC_MEMORY_HEAP_NAME), O_RDWR);
+-   dma_buf_heaps->protected_fd = -1;
++   ion_alloc->memory_fd = open("/dev/ion", O_RDWR | O_CLOEXEC);
++   ion_alloc->protected_fd = -1;
+ 
+-   if (dma_buf_heaps->memory_fd < 0)
++   if (ion_alloc->memory_fd < 0)
+    {
+-      free(dma_buf_heaps);
++      free(ion_alloc);
+       return WSIALLOC_ERROR_NO_RESOURCE;
+    }
+ 
+-   *allocator = dma_buf_heaps;
++   *allocator = ion_alloc;
+    return WSIALLOC_ERROR_NONE;
+ }
+ 

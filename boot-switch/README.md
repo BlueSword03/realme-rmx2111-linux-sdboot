@@ -111,3 +111,39 @@ sudo /usr/local/sbin/boot-switch to-linux --no-reboot
   - 当前 SD 卡上的 Debian 12 rootfs 实际沿用该文件名存放（`debian.ext4` 仅是本仓库 `sdboot/out/` 下的构建产物名），所以现行部署可正常工作；
   - 若 P0 回归时重新把镜像推成 `debian.ext4`（或改名），刷写 Linux 镜像会被该检查拦下，需 `--force` 或保持文件名为 `alpine.ext4`。
   - **本版未改动 `boot-switch.sh` 逻辑**，此处仅记录该现状供后续整理命名时一并处理。
+
+---
+
+## SD rootfs 文件名实机核实（2026-12-13，GPU Phase 1 期间）
+
+在真机上直接读取 block/loop 状态，确认当前**正在运行**的 rootfs 就是该历史文件名：
+
+```text
+# losetup -a
+/dev/loop0: [45825]:27 (/mnt/sd/alpine.ext4)
+# cat /sys/block/loop0/loop/backing_file
+/mnt/sd/alpine.ext4
+```
+
+`/dev/mmcblk0p1`（7.4 GiB vfat，即 SD 卡第 1 分区）上的 ext4 镜像清单：
+
+```text
+alpine.ext4         4 288 675 840 B   ← 当前运行中的 Debian 12 rootfs
+alpine.ext4.bak       536 870 912 B
+alpine-3.20.ext4.bak  536 870 912 B
+boot_android.img       33 554 432 B
+boot_sdboot.img        23 144 448 B
+```
+
+结论：
+
+- **没有** `rootfs.ext4`、也**没有** `debian.ext4` 落在 SD 卡上；
+  `sdboot/init.c` 里的 `IMG_PATH = SDMNT "/rootfs.ext4"` 是**早期 Alpine 遗留的兜底路径**，
+  当前启动链走的是 `ALPINE_PATH = SDMNT "/alpine.ext4"`（`init.c` 中 Alpine 分支优先尝试）。
+- `sdboot/mkdebian.sh` 产出的本地文件名是 `sdboot/out/debian.ext4`，
+  **部署到 SD 卡时必须改名为 `alpine.ext4`**，否则 `init.c` 不会挂载它、`boot-switch.sh`
+  的 SD 校验也会 `die "SD card is mounted but alpine.ext4 was not found!"`。
+- 因此 `boot-switch.sh` 里写死 `alpine.ext4` **不是当前故障点**（该文件确实存在），
+  但它和 `mkdebian.sh` 的产物名 `debian.ext4` 之间的不一致是**实打实的命名隐患**：
+  只要按 `mkdebian.sh` 的默认产物名部署，就会同时踩到启动链与切换工具两处。
+  建议后续统一为「构建产物名 = SD 上文件名」，或让两处都读同一个配置项。

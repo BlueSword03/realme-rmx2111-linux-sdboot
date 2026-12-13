@@ -1,0 +1,7 @@
+{
+  global:
+    rmx_GetInstanceProcAddr;
+    rmx_GetDeviceProcAddr;
+  local:
+    *;
+};

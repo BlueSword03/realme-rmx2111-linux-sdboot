@@ -1,0 +1,20 @@
+{
+    "file_format_version": "1.1.2",
+    "layer": {
+        "name": "VK_LAYER_RMX_zink_compat",
+        "type": "GLOBAL",
+        "library_path": "/usr/local/lib/libVkLayer_rmx_zink.so",
+        "api_version": "1.3.0",
+        "implementation_version": "1",
+        "description": "RMX2111 MT6853 Zink compatibility layer (Mali-G57 / malisx2, MTK ION dma-buf)",
+        "functions": {
+            "vkGetInstanceProcAddr": "rmx_GetInstanceProcAddr",
+            "vkGetDeviceProcAddr": "rmx_GetDeviceProcAddr"
+        },
+        "instance_extensions": [],
+        "device_extensions": [],
+        "disable_environment": {
+            "DISABLE_RMX_ZINK_LAYER": "1"
+        }
+    }
+}
