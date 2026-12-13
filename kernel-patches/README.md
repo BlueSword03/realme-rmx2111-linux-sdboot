@@ -1,9 +1,24 @@
 # 内核源码补丁记录
 
-这 3 处改动直接在 `sanba0519-OPPO-Realme_kernel_4.14_MT6853/` 里，
-不在本仓库内（内核树没有版本控制）。
+下文的 **9 项补丁（`#1–#9`）已全部纳入内核仓库
+`sanba0519-OPPO-Realme_kernel_4.14_MT6853` 的 git 版本控制**，
+不再需要手工打补丁：
 
-**换内核树或重新拉取源码后，必须重新应用这三处，否则编译过不去。**
+- **`#1–#5`**（Mali `vm_fault_t`、`mtk_dcm.h`、`kree/mem.h`、`selection.c`、`mtk_drm_gem.c`）：
+  commit **`8dcf558cb`**（2026-12-13，`rmx2111-linux: 内核 4.14 编译修复与 DRM GEM 非 ION 回退（补丁 #1–#5）`）
+- **`#6–#9`**（`oplus_charger` 标准 power_supply、`leds-mtk-disp` 标准 backlight、`mtk_dsi` DPMS 唤醒、`backlight.c` 判空）：
+  commit **`8dddbad10`**（2026-12-07，`rmx2111-linux: 适配标准 power_supply/backlight ABI、DSI DPMS 唤醒与 backlight 空指针修复`）
+
+> **单列说明：`virt/kvm/arm/mmio.c`（KVM ISV=0 MMIO 处理）属于 KVM/DroidVM 线
+> 的独立补丁，不属于本文件描述的 SD-Boot 9 项内核补丁。** 它已在同一内核仓库
+> 单独提交为 **`8156faa45`**（2026-12-13），详见下文「附：KVM 线独立补丁」。
+>
+> 另有 CI 构建修复 commit **`2945fc106`**（`.github/workflows/Build Kernel.yml`，
+> 构建前强制开启并硬校验 SELinux permissive 开关），属构建配置改动，
+> 同样不计入 9 项补丁。
+
+本文件保留每项补丁的**原理、症状与人工核对方法**，用于换内核树（如上游
+`b026ccc37` 等基线）时的逐项核对；正常情况下直接 checkout 上述 commit 即可。
 
 ---
 
@@ -129,19 +144,62 @@ typedef int vm_fault_t;
 
 ## 应用方式
 
-改动很小，直接改文件即可，不值得维护 patch 文件。改完确认：
+**首选：直接 checkout 内核仓库里的提交**
 
 ```bash
-K=/path/to/sanba0519-OPPO-Realme_kernel_4.14_MT6853
-
-grep -n "typedef int vm_fault_t" \
-  $K/drivers/misc/mediatek/gpu/gpu_mali/mali_valhall/mali-r32p1/drivers/gpu/arm/midgard/mali_kbase_mem_linux.h
-
-grep -n "CONFIG_MACH_MT6853" \
-  $K/drivers/misc/mediatek/base/power/include/mtk_dcm.h
-
-grep -n "linux/kconfig.h" \
-  $K/drivers/misc/mediatek/geniezone/public/kree/mem.h
+K=/home/bluesword/Projects/Realme_V5/sanba0519-OPPO-Realme_kernel_4.14_MT6853
+cd "$K"
+git log --oneline -n 4        # 应能看到 2945fc106 / 8156faa45 / 8dcf558cb / 8dddbad10
+git show 8dcf558cb --stat     # 补丁 #1–#5
+git show 8dddbad10 --stat     # 补丁 #6–#9
 ```
 
-三处都应该有条输出。
+若换了内核基线（例如重新拉取上游分支），可把这两段改动 cherry-pick 过去：
+
+```bash
+git cherry-pick 8dddbad10 8dcf558cb
+```
+
+**核对：确认 9 项补丁都在**
+
+```bash
+K=/home/bluesword/Projects/Realme_V5/sanba0519-OPPO-Realme_kernel_4.14_MT6853
+
+# #1–#5
+grep -n "typedef int vm_fault_t" \
+  $K/drivers/misc/mediatek/gpu/gpu_mali/mali_valhall/mali-r32p1/drivers/gpu/arm/midgard/mali_kbase_mem_linux.h
+grep -n "CONFIG_MACH_MT6853" \
+  $K/drivers/misc/mediatek/base/power/include/mtk_dcm.h
+grep -n "linux/kconfig.h" \
+  $K/drivers/misc/mediatek/geniezone/public/kree/mem.h
+grep -c "^int set_selection(" $K/drivers/tty/vt/selection.c    # 应为 1（旧版无锁副本已删除）
+grep -n "fallback to drm_gem_prime_import" \
+  $K/drivers/gpu/drm/mediatek/mtk_drm_gem.c
+
+# #6–#9
+grep -n "oplus_charger.std_psy"        $K/drivers/power/oplus/oplus_charger.c
+grep -n "leds_mtk_disp.std_bl"         $K/drivers/misc/mediatek/leds/leds-mtk-disp.c
+grep -n "rmx_linux_dpms"               $K/drivers/gpu/drm/mediatek/mtk_dsi.c
+grep -n "if (!evdata || !evdata->info)" $K/drivers/video/backlight/backlight.c
+```
+
+九处都应该有条输出。
+
+---
+
+## 附：KVM 线独立补丁（`virt/kvm/arm/mmio.c`，**不属于 SD-Boot 9 项**）
+
+**提交**：`8156faa45`（2026-12-13，`KVM: arm64: 处理 ISV=0 的 MMIO 异常并旁听客体串口（DroidVM/KVM 线）`）
+
+**文件**：`virt/kvm/arm/mmio.c`
+
+**原因**：`io_mem_abort()` 在 data abort syndrome 的 `ISV=0`（典型是 `LDP`/`STP`
+或 acquire/release 类访存）时原先直接 `kvm_err()` + `return -ENOSYS`，客体
+（crosvm 里的 UEFI/Linux）在这些访存上直接崩溃。
+
+**改法**：
+- 按 `WnR` 位分流：写 → `kvm_skip_instr()` 跳过 4 字节定长指令并返回 1（该次写被静默丢弃，仅打印 ipa/hsr/pc）；读 → `kvm_inject_dabt()` 注入 Data Abort 交还客体处理；
+- 附带调试用的**客体串口旁听**：命中 `0x09000000–0x09000fff` 的写按行 `pr_info("GUEST-UART: ...")` 输出到宿主 dmesg，用于 crosvm 侧未接 UART 时观察客体启动日志（该功能默认始终开启，属纯调试辅助）。
+
+**说明**：该补丁服务于 KVM / DroidVM 虚拟化线，与 SD-Boot 启动链无关，
+因此不计入上文 9 项；但同样已纳入内核仓库版本控制，无需手工重打。

@@ -4,6 +4,15 @@
 
 ---
 
+## v1.2 变更（2026-12-13）
+
+- **Android App 升级为 Material Design 3**：改用官方 `com.google.android.material:material:1.12.0` 与 Gradle 构建（AGP 9.3.0 / Gradle 9.5 / JDK 25 / compileSdk 37），跟随系统深浅色、Android 12+ 壁纸动态取色（Material You），状态胶囊 / 卡片 / 胶囊按钮 / MaterialAlertDialog 全部使用 MD3 颜色角色。APK 体积由 25 KB 增至约 9.5 MiB（自带 AndroidX/Material 资源）。
+- **Linux 侧修复 GTK3 文字重影**（`linux/switch-to-android-gui.py`，`0c69817`）：彩色底块改用 `inset box-shadow` 绘制，避免独立图层 + 局部重绘叠加；`set_busy()` 改用样式类而非 `set_sensitive(False)`，按钮始终留在 normal 绘制路径；显式覆盖 `:hover`/`:active`/`:focus` 并取消焦点环；修正默认按钮（“确定执行”）未成为 default 的问题；标题栏纳入统一深色样式。
+- 内核镜像仍为 `#12`（`boot_linux.img` = `755fa91b...`，32 MiB 零填充并清除 AVB 页脚），双端 SHA256 校验逻辑未变。
+- 打包脚本 `package-release.sh` 默认版本号由 `v1.0` 更新为 `v1.2`（仍支持 `bash package-release.sh <version>` 覆盖）。产物：`build/rmx2111-boot-switch-v1.2.tar.gz` + `.sha256`。
+
+---
+
 ## 核心安全设计
 
 1. **统一 32 MiB 镜像与 AVB 页脚清理**
@@ -92,3 +101,13 @@ sudo /usr/local/sbin/boot-switch to-linux --no-reboot
 
 - **更新了 Android Magisk / Boot**：在 Android App 点「备份当前 Android Boot」（或 `boot-switch.sh backup-android`），并把更新后的镜像同步给 Linux 侧 `/opt/boot-switch/`（或 SD 卡 `/boot-switch/` 后两边跑 `sync-from-sd`）。
 - **更新了 Linux 内核**：在宿主机重新执行 `prepare-images.sh` 后重跑 `deploy-android.sh` / `deploy-linux.sh`。
+
+---
+
+## 注意事项
+
+- **`boot-switch.sh` 的 SD rootfs 校验仍按历史文件名 `alpine.ext4` 判断**（`android/boot-switch.sh` 的 `check_sdcard()` 与 `flash_target()`）：
+  - 只检查 `/mnt/media_rw/<分区>/alpine.ext4` 是否存在，找不到时会 `die "SD card is mounted but alpine.ext4 was not found!"`；
+  - 当前 SD 卡上的 Debian 12 rootfs 实际沿用该文件名存放（`debian.ext4` 仅是本仓库 `sdboot/out/` 下的构建产物名），所以现行部署可正常工作；
+  - 若 P0 回归时重新把镜像推成 `debian.ext4`（或改名），刷写 Linux 镜像会被该检查拦下，需 `--force` 或保持文件名为 `alpine.ext4`。
+  - **本版未改动 `boot-switch.sh` 逻辑**，此处仅记录该现状供后续整理命名时一并处理。

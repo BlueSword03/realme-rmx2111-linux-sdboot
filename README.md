@@ -8,19 +8,19 @@ realme V5（RMX2111 / MT6853 / 天玑 720）的 **SD 卡无损双系统 Linux** 
 
 ---
 
-## 当前状态总览（`debian` 分支 · 2026-12-10）
+## 当前状态总览（`debian` 分支 · 2026-12-13）
 
 | 能力 | 状态 | 说明 |
 |---|---|---|
-| **内核与启动链** | ✅ | 自编 `4.14.186-by-sanba-coolapk@sanba #12`（`CONFIG_VT=y` + `KVM` + 9 项补丁，见 [kernel-patches/README.md](kernel-patches/README.md)），cmdline 开关隔离确保原厂 Android 零影响 |
-| **Android 13 ↔ Debian 12 双系统切换** | ✅ | 双端一键切换工具链（[boot-switch/README.md](boot-switch/README.md)），32 MiB 全量 SHA256 校验，双端均已同步至 `#12` |
+| **内核与启动链** | ✅ | 自编内核构建 **`#12`**（`4.14.186-by-sanba-coolapk@sanba`，`CONFIG_VT=y` + `KVM` + cmdline 隔离）；源码含 **9 项 SD-Boot 补丁**（`#1–#5` @ `8dcf558cb`、`#6–#9` @ `8dddbad10`）+ KVM 线独立补丁（`8156faa45`，不计入 9 项），均已入内核仓库版本控制，详见 [kernel-patches/README.md](kernel-patches/README.md)。注意区分：**`#12` 是内核构建编号，9 项补丁是叠加在该构建源码上的修改集** |
+| **Android 13 ↔ Debian 12 双系统切换** | ✅ | 双端一键切换工具链（[boot-switch/README.md](boot-switch/README.md)），32 MiB 全量 SHA256 校验，双端均已同步至内核 `#12`；**v1.2**：Android App 升级 Material Design 3（Gradle 构建，APK ~9.5 MiB）、Linux GTK3 界面文字重影修复 |
 | **Debian 12 (`bookworm`, `arm64`) + Phosh 0.24** | ✅ | 4090 MiB FAT32 兼容 ext4 rootfs（可用 ~1.8 GiB）、`phoc` 0.24 绑 A76 大核、XWayland、`squeekboard`、GNOME Settings 43.6、中英 Locale |
 | **显示、背光、DPMS 与多点触控** | ✅ | 原生 DRM/KMS 1080×2400 @60Hz、标准 `/sys/class/backlight/lcd-backlight` + 自动亮度、电源键真硬件 DSI 息屏/亮屏与长按关机菜单、Novatek 触屏全正常 |
-| **无线网络（Wi-Fi + 蓝牙 5.2 + USB RNDIS）** | ✅ | 2.4G/5G 80MHz Wi-Fi（NetworkManager，实测 390 Mbps）、蓝牙 5.2（`/dev/stpbt` ↔ `/dev/vhci` + BlueZ + A2DP + `rmx-rfkill-daemon`）、USB RNDIS/串口共存 |
+| **无线网络（Wi-Fi + 蓝牙 5.2 + USB RNDIS）** | ✅ | 2.4G/5G 80MHz Wi-Fi（NetworkManager，5 GHz 80 MHz 链路协商速率 390 Mbps，非 iperf 吞吐）、蓝牙 5.2（`/dev/stpbt` ↔ `/dev/vhci` + BlueZ + A2DP + `rmx-rfkill-daemon`）、USB RNDIS/串口共存 |
 | **音频（扬声器 / 麦克风 / 3.5mm 耳机 / 蓝牙）** | ✅ | ALSA UCM2（`mt6853-mt6359`）+ PipeWire/WirePlumber + `rmx-jack-daemon` 3/4 段耳机自动热切换 + `mpv` 热切换播放 |
 | **传感器、震动与手电筒** | ✅ | `rmx-sensor-proxy` 桥接 `/dev/hf_manager`（四方向自动旋转 + 环境光自动亮度 + 倾斜补偿指南针 + 距离传感器）、`feedbackd` 线性马达震动、MT6360 后置手电筒 |
 | **电源与电池** | ✅ | `oplus_charger.std_psy=1` 标准 Linux ABI + `upower` + `rmx-lowbatt-guard` 低电安全关机（深度休眠 S3 暂搁置） |
-| **GPU 3D 硬件加速 (Mali-G57)** | ⬜ | `/dev/mali0`（`valhall r32p1` JM `11.31`）内核驱动在线，当前走 Pixman/Cairo 软件渲染；下一阶段启动 Phase 0 探路（见 [HARDWARE_MATRIX.md](HARDWARE_MATRIX.md)） |
+| **GPU 3D 硬件加速 (Mali-G57)** | 🟡 | **Phase 0 已实机通过**：`/dev/mali0` 返回 `11.31`，开源 `malisx2` 0.7.0 直连 `/dev/mali0` 跑通 Vulkan 1.3（`vkCmdFillBuffer` 写回 `0xCAFEBABE` 命中），闭源全志 `libmali` 已证伪；**Phase 1 宿主机产物已构建**（`rmx_zink_layer` + ION 版 `vulkan-wsi-layer`），待接机验收屏幕 3D 与 Phase 2 `phoc` 切 `gles2`；GPU 产物尚未入库，桌面当前仍走 Pixman/Cairo 软渲染（见 [HARDWARE_MATRIX.md](HARDWARE_MATRIX.md)） |
 
 ---
 
@@ -35,7 +35,7 @@ linux_port-sdboot/
 │   ├── prepare-images.sh       生成统一 32 MiB boot_android.img / boot_linux.img + SHA256SUMS
 │   ├── deploy-android.sh       ADB 部署 Android 侧 BootSwitch APK 与镜像
 │   └── deploy-linux.sh         SSH / 离线包部署 Linux 侧切换工具与桌面图标
-├── kernel-patches/             4.14.186 内核源码 9 项补丁记录（含 #12 cmdline 隔离补丁）
+├── kernel-patches/             4.14.186 内核源码 9 项补丁记录（#1–#5 / #6–#9 提交号与核对方法，另附 KVM 线 mmio.c 说明）
 │   └── README.md
 ├── sdboot/                     SD 卡启动链与 rootfs 构建
 │   ├── build.sh                构建 boot_sdboot*.img
@@ -114,7 +114,7 @@ sudo /usr/local/sbin/boot-switch to-android
 | 手电筒 | MT6360 `/dev/flashlight`（关闭 fd 时内核自动熄灭，需由 `rmx-torch` 后台驻留持有 fd） |
 | 无线 | Wi-Fi `wmt-init` + `gen4m`；蓝牙 `/dev/stpbt` ↔ `/dev/vhci`（`rmx-bt-bridge`） |
 | 网络 | USB RNDIS `192.168.42.2`（`enx021122334466` / metric 1000）与 Wi-Fi（metric 600）共存 |
-| GPU | `/dev/mali0`（Mali-G57 MC3，`mali valhall r32p1-01eac0`，JM `11.31`），待 Phase 0 适配用户态 |
+| GPU | `/dev/mali0`（Mali-G57 MC3，`mali valhall r32p1-01eac0`，JM `11.31`）；Phase 0 已通过，Phase 1 宿主机构建完成待接机验收 |
 | 内存 | 7579 MB 总量 |
 
 ---
