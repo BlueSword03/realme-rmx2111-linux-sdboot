@@ -20,7 +20,7 @@ realme V5（RMX2111 / MT6853 / 天玑 720）的 **SD 卡无损双系统 Linux** 
 | **音频（扬声器 / 麦克风 / 3.5mm 耳机 / 蓝牙）** | ✅ | ALSA UCM2（`mt6853-mt6359`）+ PipeWire/WirePlumber + `rmx-jack-daemon` 3/4 段耳机自动热切换 + `mpv` 热切换播放 |
 | **传感器、震动与手电筒** | ✅ | `rmx-sensor-proxy` 桥接 `/dev/hf_manager`（四方向自动旋转 + 环境光自动亮度 + 倾斜补偿指南针 + 距离传感器）、`feedbackd` 线性马达震动、MT6360 后置手电筒 |
 | **电源与电池** | ✅ | `oplus_charger.std_psy=1` 标准 Linux ABI + `upower` + `rmx-lowbatt-guard` 低电安全关机（深度休眠 S3 暂搁置） |
-| **GPU 3D 硬件加速 (Mali-G57)** | 🟢 | **Phase 2 主体完成**（2026-12-13，内核 `#13`）：补丁 `#10`（`d9c2c9222`）用 cmdline `rmx_drm_render=1` 按需开启 `DRIVER_RENDER`，`/dev/dri/renderD128` 已出现且 `rmx` 可读写；`phoc` 以 `WLR_RENDERER=gles2` 点亮并暴露 **`zwp_linux_dmabuf_v1`**(v4)；`glmark2-es2-wayland` 完整跑出 **Score 485**（`zink Vulkan 1.3(Mali-G57)`，1080×2400 上屏）。**遗留阻塞**：`malisx2` import→re-export 路径泄漏 fd（`phoc` 跑完一次 glmark2 后 53→1020），之后 `vkcube-wayland` 必现 `Too many open files`。默认桌面保持安全 `pixman`；`gles2` 为 opt-in，`start-phosh` 带失败自动回退。详见 [gpu/README.md](gpu/README.md) §6 |
+| **GPU 3D 硬件加速 (Mali-G57)** | 🟢 | **Phase 2 完成**（2026-12-13，内核 `#13`）：补丁 `#10`（`d9c2c9222`）用 cmdline `rmx_drm_render=1` 按需开启 `DRIVER_RENDER`，`/dev/dri/renderD128` 已出现且 `rmx` 可读写；`phoc` 以 `WLR_RENDERER=gles2` 点亮并暴露 **`zwp_linux_dmabuf_v1`**(v4)。**fd 泄漏已修**（`gpu/zink_sync_shim/`，`phoc` fd 稳定、`vkcube` 连跑不报错）。**打开「设置」必崩已修**：根因是 `phoc` 缩略图渲染目标写死 `DRM_FORMAT_MOD_INVALID`，补丁 `gpu/patches/0003-phoc-linear-modifier-thumbnail.patch` 改用 LINEAR（真实 Phosh 下连开关 5 次 `phoc` 同一 PID，Graphics 显示 `zink Vulkan 1.3(Mali-G57 ...)`，截图 `gpu/test/phase2/p2_phosh_gles2_settings.png`）。**默认桌面已切为 `gles2`**，`start-phosh` 带启动回退 + **运行期**崩溃自动回退 `pixman` 守护（实测 SIGABRT 后 5 s 亮屏恢复）。详见 [gpu/README.md](gpu/README.md) §6 |
 
 ---
 
@@ -123,7 +123,7 @@ sudo /usr/local/sbin/boot-switch to-android
 | 手电筒 | MT6360 `/dev/flashlight`（关闭 fd 时内核自动熄灭，需由 `rmx-torch` 后台驻留持有 fd） |
 | 无线 | Wi-Fi `wmt-init` + `gen4m`；蓝牙 `/dev/stpbt` ↔ `/dev/vhci`（`rmx-bt-bridge`） |
 | 网络 | USB RNDIS `192.168.42.2`（`enx021122334466` / metric 1000）与 Wi-Fi（metric 600）共存 |
-| GPU | `/dev/mali0`（Mali-G57 MC3，`mali valhall r32p1-01eac0`，JM `11.31`）+ `/dev/dri/renderD128`（内核 `#13`）；malisx2 Vulkan 1.3，Mesa 25.0.7 zink；`phoc gles2` 可用（需 `WLR_DRM_NO_MODIFIERS=1`），`glmark2-es2-wayland` Score 485；`vkcube-wayland` 受 malisx2 fd 泄漏阻塞。见 [gpu/README.md](gpu/README.md)、[gpu/mesa/README.md](gpu/mesa/README.md) |
+| GPU | `/dev/mali0`（Mali-G57 MC3，`mali valhall r32p1-01eac0`，JM `11.31`）+ `/dev/dri/renderD128`（内核 `#13`）；malisx2 Vulkan 1.3，Mesa 25.0.7 zink；`phoc gles2` 已作为默认桌面（`WLR_DRM_NO_MODIFIERS=1` + phoc 缩略图 LINEAR 补丁），`glmark2-es2-wayland` Score 485，`vkcube-wayland` fd 稳定。见 [gpu/README.md](gpu/README.md)、[gpu/mesa/README.md](gpu/mesa/README.md) |
 | 内存 | 7579 MB 总量 |
 
 ---

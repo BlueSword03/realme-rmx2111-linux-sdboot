@@ -28,7 +28,8 @@
 | **`glmark2-es2-wayland`** | ✅ **不再崩溃** | 升级前 exit 139 → 升级后 exit 0，`zink Vulkan 1.3(Mali-G57)` 窗口 1080×2184 |
 | `vkcube-wayland` 上屏 | ✅ **已修** | surface/format 早已跑通；fd 泄漏由 `librmx_dmabuf_sync.so` 修掉后连跑 5 次 `Too many open files`=0，屏幕上可见立方体（见 §6.4）|
 | **Phase 2：内核 `#13` + `renderD128`** | ✅ | 补丁 `#10`/`d9c2c9222` + cmdline `rmx_drm_render=1`，`rmx` 可读写 |
-| **Phase 2：`phoc` `WLR_RENDERER=gles2`** | ✅ 有条件 | 需 `WLR_DRM_NO_MODIFIERS=1`（malisx2 只有 LINEAR）；`zwp_linux_dmabuf_v1` 已暴露 |
+| **Phase 2：`phoc` `WLR_RENDERER=gles2`** | ✅ **可日常** | `WLR_DRM_NO_MODIFIERS=1` + phoc 缩略图 LINEAR 补丁（§6.10）；`zwp_linux_dmabuf_v1` 已暴露；真实 Phosh 会话点开「设置」不再崩 |
+| **Phase 2：`start-phosh` 运行期崩溃守护** | ✅ | `gles2` 下 `phoc` 任何时刻异常退出 → 存 `/tmp/phoc-gles2-crash.log` → 改写 `/etc/rmx-gpu-renderer=pixman` → 自动拉起 pixman 亮屏（实测 5 s）|
 | **Phase 2：`glmark2-es2-wayland`** | ✅ | `zink Vulkan 1.3(Mali-G57)`，完整跑 **Score 485**（1080×2400 上屏）|
 | **Phase 2：`phoc` fd 稳定性** | ✅ **已修** | Mesa 25.0.7 在 `EXPORT_SYNC_FILE` 失败分支漏 `close(fd)`；shim 模拟成功路径后 `50→55`（glmark2）/`57`（vkcube）且**不随帧数增长**，详见 §6.4/§6.8 |
 | **Zink 3D 上屏（`wl_shm` 路径）** | ✅ | `GL_RENDERER=zink Vulkan 1.3(Mali-G57)`，1080×2400 实测 **21–26 FPS**（回读受限）|
@@ -78,7 +79,11 @@ gpu/
 │   ├── build-on-device.sh         手机端拉头文件 + cmake/ninja + 安装 + 修 manifest
 │   └── README.md                  上游拉取、补丁、已知适配坑
 ├── patches/
-│   └── 0001-wsialloc-use-mtk-ion-dma-buf-heaps.patch
+│   ├── 0001-wsialloc-use-mtk-ion-dma-buf-heaps.patch
+│   ├── 0002-wayland-wsi-optional-explicit-sync-and-linear-modifier.patch
+│   └── 0003-phoc-linear-modifier-thumbnail.patch   phoc 缩略图 LINEAR 修复（§6.10）
+├── phoc/
+│   └── build-phoc.sh              拉源码 + 打补丁 + 构建 patched phoc（产物不入库）
 ├── config/
 │   ├── udev/70-rmx-gpu.rules      /dev/mali0、/dev/ion → root:video 0660
 │   └── icd/malisx2_icd.json       ICD manifest（指向 /usr/local/lib）
@@ -499,6 +504,16 @@ export WLR_DRM_NO_MODIFIERS=1
 `wlr_renderer_clear` 断言失败直接崩溃（黑屏）。设 `WLR_DRM_NO_MODIFIERS=1`
 后整条链路强制 LINEAR，`glmark2` / 桌面正常。
 
+**`WLR_DRM_NO_MODIFIERS=1` 并不够**：它只关掉 **输出扫描/客户端缓冲** 的
+modifier 协商，`phoc` 自己的 **缩略图 / private-screencopy 渲染目标** 仍然
+写死向分配器要 `DRM_FORMAT_MOD_INVALID`（见 §6.9）。打开「设置」时 Phosh 会
+为每个 toplevel 请求一次缩略图（`phosh_toplevel_thumbnail_new_from_toplevel`
+→ `zwlr_screencopy` → `phoc:phosh_private.c` →
+`phoc_renderer_render_view_to_buffer()`），于是必然命中那条 INVALID 导入，
+`phoc` 在 `wlr_renderer_clear` 断言处 `SIGABRT`，背光常亮、桌面黑屏。
+真正的修复是 `gpu/patches/0003-phoc-linear-modifier-thumbnail.patch`
+（§6.9）。
+
 实测（`/etc/rmx-gpu-renderer = gles2`）：
 
 ```text
@@ -562,22 +577,34 @@ glmark2 Score:  152     （-b :duration=1 快速跑）
 - 屏幕截图（1080×2400，立方体真正上屏）：
   [`test/phase2/p2_vkcube_gles2.png`](test/phase2/p2_vkcube_gles2.png)。
 
-### 6.5 桌面状态与自动回退（重要）
+### 6.5 桌面状态、启动回退与**运行期**崩溃守护（重要）
 
-- `start-phosh` 的 `gles2` 路径带**自动回退**：启动 40×0.5 s 内 `phoc`+`phosh`
-  没起来、或起来后 2.5 s 内 `phoc` 退出，就保存
+- **启动回退**（原有）：`start-phosh` 的 `gles2` 路径在启动 40×0.5 s 内
+  `phoc`+`phosh` 没起来、或起来后 2.5 s 内 `phoc` 退出时，保存
   `/tmp/phoc-gles2-failure.log`、把 `/etc/rmx-gpu-renderer` 改回 `pixman`、
-  用 `pixman` 重新拉起桌面。**任何情况下都不会留黑屏。**
-- **当前设备状态（2026-12-13 收尾）**：`/etc/rmx-gpu-renderer = pixman`，
-  桌面由 `phoc WLR_RENDERER=pixman` 提供（实测 `phoc` 15779 / `phosh` 15789，
-  `FD=44`：dmabuf 2 / dri 3 / socket 18 / anon_inode 12），亮屏、触控正常，
-  `dmesg` 无 GPU/ION/panic 报错。
-- 为什么最终仍保留 `pixman` 为默认：`gles2` 会话里的 `Phosh` 自身
-  （GTK3，`GSK_RENDERER=cairo`）在 XWayland 路径上偶发
-  `display server doesn't support DRI3 modifiers` → `eglCreateImageKHR failed`
-  → `wlr_renderer_clear` 断言，桌面黑屏。这属于 **Phosh/GTK 侧**的
-  modifier 兼容问题，与 fd 泄漏无关；`fd` 泄漏本身已修好。为避免把
-  不稳定的默认桌面交给日常使用，`gles2` 继续作为 opt-in。
+  用 `pixman` 重新拉起桌面。
+- **运行期守护（新增，Phase 2 收尾）**：`gles2` 桌面稳定点亮后，
+  `start-phosh` 会再拉起一个 `__guard` 看门狗
+  （`guard_start gles2`）。它锁定本次会话的 `phoc` PID 并每秒轮询
+  `/proc/<pid>`，因此**运行中途任何时刻** `phoc` 异常退出（`SIGABRT`、
+  `SIGSEGV` 等）都能被抓到：
+  1. 保存完整现场到 **`/tmp/phoc-gles2-crash.log`**（含
+     `phoc.log`/`phosh.log`/`squeekboard.log` 尾部与 `dmesg` 尾部）；
+  2. 把 `/etc/rmx-gpu-renderer` 改写为 `pixman`（下次开机不会循环崩溃）；
+  3. 立刻以 `pixman` 重新拉起 Phosh 桌面。
+     实测 `kill -ABRT $(pidof phoc)` 后 **5 秒内**自动回到 `pixman` 亮屏桌面。
+  判定「异常」不需要拿到子进程 wait 状态：所有**主动** teardown
+  （`start-phosh stop`/重启/关机）都会先在 `stop_phosh()` 里写
+  `/run/rmx-phoc-guard.stop` 并结束看门狗，所以看门狗在无该标记时看到
+  `phoc` 消失，就一定是崩溃。`launch_phoc()` 每次启动前清除该标记。
+- **`setsid` 隔离**：`launch_phoc()` 用 `setsid runuser ...` 启动
+  `phoc`，避免串口/ssh/init 退出时 `SIGHUP` 误杀合成器（否则一次普通
+  ssh 断开看起来就和崩溃一样）。
+- **当前设备状态（2026-12-13 收尾）**：`/etc/rmx-gpu-renderer = gles2`，
+  桌面由 **`phoc WLR_RENDERER=gles2`（zink/Mali-G57）** 提供，亮屏、触控
+  正常，运行期守护已 armed（`/run/rmx-phoc-guard.pid`），`dmesg` 无
+  GPU/ION/panic 报错。用户拿起手机点开「设置 → 关于」即可看到
+  `zink Vulkan 1.3(Mali-G57 ...)`，且不再黑屏。
 - 一键切换：
 
   ```sh
@@ -595,8 +622,12 @@ glmark2 Score:  152     （-b :duration=1 快速跑）
   - `p2_gles2_desktop.png` — `phoc` 以 `gles2` 运行时的真实桌面；
   - `p2_gles2_nomod.png` — 加 `WLR_DRM_NO_MODIFIERS=1` 后 `gles2` 桌面；
   - `p2_vkcube_gles2.png` — `gles2` 会话下 `vkcube-wayland` 上屏；
-  - `p2_settings_graphics.png` — 「设置 → 关于 → Graphics」显示
-    `zink Vulkan 1.3(Mali-G57 (ARM_P...`；
+  - **`p2_phosh_gles2_settings.png`** — **真实 Phosh + `phoc gles2` 会话**
+    里打开「设置 → 关于」：Graphics 行显示
+    `zink Vulkan 1.3(Mali-G57 (ARM_P...`；这是 §6.9 修复后连续开关 5 次
+    Settings 时 `grim` 直接抓屏，`phoc` 全程同一 PID 未崩；
+  - `p2_settings_graphics.png` — 早期（修复前）以会话等价 zink 环境
+    直接拉起 Settings 抓的 Graphics 行；
   - `p2_settings_graphics_software.png` — 对照：会话缺 zink 环境时显示
     `Software Rendering`；
   - `p2_final_pixman_desktop.png` — 收尾时恢复的 `pixman` 桌面。
@@ -739,15 +770,176 @@ $ /tmp/rmx-session.log
 - `p2_settings_pixman.png` —— 收尾后 `pixman` 桌面下的 About 页，
   无 dmabuf/GPU 会话，显示 `Software Rendering`（符合预期）。
 
-诚实说明：`gles2` 会话下从 Phosh 里再由 GUI 启动 `gnome-control-center`
-（无论 `GSK_RENDERER=cairo` 还是 `GDK_GL=disable`）都会把 `phoc` 撞到 §6.5
-的 Phosh/GTK DRI3 modifier 断言（`display server doesn't support DRI3
-modifiers` → `eglCreateImageKHR failed` → `wlr_renderer_clear` 断言，
-应用与 `phoc` 一起退出）。这是 **Phosh/GTK 侧**的会话问题，不是 Settings
-面板的问题，也不是 fd 泄漏。因此本截图是在同一 `gles2` 合成器上以会话
-等价的 zink 环境直接拉起 Settings 抓的；而 `Renderer` 属性的返回值已在
-**真实 Phosh 会话**里用 `gdbus` 实测为
-`zink Vulkan 1.3(Mali-G57 (ARM_PROPRIETARY))`。两者相互印证：面板的第 2 条
-取数路径（session 属性）已经能拿到 GPU 串，不再依赖第 3 条会掉到
-llvmpipe 的兜底路径。`pixman` 会话下同一 About 页显示 `Software Rendering`
-符合预期。
+**已修复（2026-12-13，§6.10）**：早期在 `gles2` 会话里从 Phosh 启动
+`gnome-control-center` 会把 `phoc` 撞到 `wlr_renderer_clear` 断言
+（`display server doesn't support DRI3 modifiers` →
+`eglCreateImageKHR failed` → `assert(r->rendering)`）而整机黑屏。
+根因已定位为 `phoc` 缩略图渲染目标写死 `DRM_FORMAT_MOD_INVALID`，
+并非 Settings 面板的问题，也不是 fd 泄漏。打完
+`gpu/patches/0003-phoc-linear-modifier-thumbnail.patch` 后，
+**真实 Phosh + `phoc WLR_RENDERER=gles2` 会话**里连续开关
+「设置 → 关于」5 次，`phoc` 全程同一 PID
+（实测 `pid=9996`，`fd 61 → 64 → 66`，`DRI3=0`、`assert=0`），
+`squeekboard` / `kgx` / `phosh-mobile-settings` / `vkcube-wayland` /
+`glmark2-es2-wayland` 也都不再触发崩溃。截图
+[`test/phase2/p2_phosh_gles2_settings.png`](test/phase2/p2_phosh_gles2_settings.png)
+即该真实会话下 `grim` 抓的 About 页，Graphics 行显示
+`zink Vulkan 1.3(Mali-G57 (ARM_P...`。`pixman` 会话下同一 About 页显示
+`Software Rendering` 符合预期。
+
+---
+
+## 6.10 `phoc` 缩略图 `DRM_FORMAT_MOD_LINEAR` 修复（打开设置不再崩）
+
+### 6.10.1 现象与完整证据链
+
+真实 Phosh 会话、`phoc WLR_RENDERER=gles2`（zink/malisx2）下，点开
+「设置」（`gnome-control-center`）的瞬间 `phoc` 直接 `SIGABRT`：屏幕
+变黑、背光仍亮，SSH 上去看不到 `phoc`/`phosh`。`/tmp/phoc.log` 末段：
+
+```text
+MESA: error: zink: display server doesn't support DRI3 modifiers and driver can't handle INVALID<->LINEAR!
+
+(phoc:1427): phoc-wlroots-CRITICAL **: [EGL] command: eglCreateImageKHR,
+  error: EGL_BAD_ALLOC (0x3003), message: "createImageFromDmaBufs failed"
+(phoc:1427): phoc-wlroots-CRITICAL **: [render/egl.c:725] eglCreateImageKHR failed
+phoc: render/wlr_renderer.c:105: wlr_renderer_clear: Assertion `r->rendering' failed.
+```
+
+`gdb -p $(pidof phoc)` 抓到的 backtrace（`SIGABRT`）：
+
+```text
+#5  wlr_renderer_clear () from /lib/aarch64-linux-gnu/libwlroots.so.10
+#6  0x...  (phoc, phoc_renderer_render_view_to_buffer)
+#7  0x...  (phoc, phosh_private thumbnail_frame_handle_copy)
+#8  libffi.so.8
+#13 libwayland-server.so.0 wl_event_loop_dispatch
+```
+
+注意 **#6/#7 在 Wayland 请求处理路径里**（libffi + wayland-server），
+不是合成器主循环。对应源码：
+
+- `phoc/src/phosh-private.c:440` → `phoc_renderer_render_view_to_buffer()`
+- `phoc/src/render.c:591-592`（0.24.0）：
+
+```c
+wlr_drm_format_set_add (&fmt_set, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID);
+...
+wlr_renderer_begin_with_buffer (self->wlr_renderer, buffer);   // 失败被忽略
+wlr_renderer_clear (self->wlr_renderer, ...);                  // assert(r->rendering)
+```
+
+### 6.10.2 根因（`file:line`）
+
+1. **触发者是 Phosh 的缩略图，不是设置面板本身**：Phosh 0.24 在每次
+   toplevel 出现/尺寸变化时都会请求一次窗口缩略图
+   （`phosh/src/overview.c:236 request_thumbnail()` →
+   `phosh_toplevel_thumbnail_new_from_toplevel()` →
+   `zwlr_screencopy` → `phoc/src/phosh-private.c:440`）。
+   打开「设置」= 新 toplevel → 必然请求缩略图。
+2. **`phoc` 向分配器要 `DRM_FORMAT_MOD_INVALID`**
+   （`phoc/src/render.c:575`）：`wlr_allocator_create_buffer()` 用
+   `gbm_bo_create_with_modifiers(..., {INVALID}, 1)`。malisx2/GBM 拒绝
+   INVALID 这个“伪 modifier”，回落成隐式 `gbm_bo_create()`，得到
+   LINEAR 缓冲，而 `wlr_dmabuf_attributes.modifier` 被填成
+   **`DRM_FORMAT_MOD_INVALID`**（`wlroots/render/allocator/gbm.c:136`）。
+3. **zink 拒绝 INVALID→LINEAR 的隐式转换**：
+   `mesa/src/gallium/drivers/zink/zink_resource.c:2022`：
+
+   ```c
+   if (whandle->modifier == DRM_FORMAT_MOD_INVALID) {
+      if (!zink_screen(pscreen)->driver_workarounds.can_do_invalid_linear_modifier) {
+         mesa_loge("zink: display server doesn't support DRI3 modifiers "
+                   "and driver can't handle INVALID<->LINEAR!");
+         return NULL;
+      }
+   }
+   ```
+
+   该 workaround 只在 `zink_screen.c:3029` 对
+   `MESA_TURNIP`/`MESA_NVK`/`MESA_LLVMPIPE` 置真；malisx2 报的是
+   `VK_DRIVER_ID_ARM_PROPRIETARY`，不在名单里 → 直接返回 `NULL`。
+4. **EGL 导入失败**：`wlroots/render/egl.c:725` `eglCreateImageKHR` 返回
+   `EGL_NO_IMAGE_KHR`，`renderer_bind_buffer()` 返回 false，
+   但 `phoc` 忽略了 `wlr_renderer_begin_with_buffer()` 的返回值。
+5. **断言**：`wlroots/render/wlr_renderer.c:105`
+   `assert(r->rendering)` 失败 → `abort()` → 整个合成器消失。
+
+**独立复现**：`gpu/test` 之外的 `rmx_dmabuf_probe`（一个 ~200 行的
+EGL/GBM 小程序，仅用系统 `libgbm.so.1`/`libEGL.so`）在同一台机器、
+同一 zink 环境下直接证明：ARGB8888 + `MOD_INVALID` 的
+`eglCreateImageKHR` 返回 `EGL_BAD_ALLOC (0x3003)`，改成
+`MOD_LINEAR` 后返回成功；与 `phoc` 日志逐字一致。
+
+### 6.10.3 修复
+
+`gpu/patches/0003-phoc-linear-modifier-thumbnail.patch`（两处，最小侵入）：
+
+1. 缩略图渲染目标改用 **`DRM_FORMAT_MOD_LINEAR`**
+   （malisx2 唯一支持的 modifier，语义等价且更省一次隐式分配）；
+2. 检查 `wlr_renderer_begin_with_buffer()` 返回值，失败时记日志并
+   返回 `FALSE`，**绝不**在未绑定缓冲时调用 `wlr_renderer_clear()`
+   （这是对上游“忽略返回值”的防御性修补，任何后端都不会再因此 abort）。
+
+### 6.10.4 从源码复现构建（真机 aarch64，无 rootfs 改动）
+
+```sh
+# 0) 取源码（0.24.0，与 Debian bookworm 的 phoc 0.24.0-1 对应）
+curl -L -o phoc.tar.gz   https://gitlab.gnome.org/World/Phosh/phoc/-/archive/v0.24.0/phoc-v0.24.0.tar.gz
+tar xzf phoc.tar.gz && cd phoc-v0.24.0
+patch -p1 < /path/to/gpu/patches/0003-phoc-linear-modifier-thumbnail.patch
+
+# 1) 装构建依赖（只装 -dev，不升级运行时库）
+apt-get install -y --no-install-recommends \
+  meson ninja-build pkg-config gcc \
+  libwlroots-dev libgtk-3-dev libglib2.0-dev libgnome-desktop-3-dev \
+  libhandy-1-dev libgirepository1.0-dev libinput-dev libdrm-dev \
+  libpixman-1-dev libwayland-dev libxkbcommon-dev \
+  wayland-protocols libgdk-pixbuf-2.0-dev libgsettings-desktop-schemas-dev
+
+# 2) 构建（-Dembed-wlroots=disabled：动态链接系统 libwlroots.so.10，
+#    避免再编一份 wlroots）
+export PKG_CONFIG_PATH=/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig
+meson setup build --buildtype=debugoptimized \
+  -Dtests=false -Dgtk_doc=false -Dxwayland=enabled -Dembed-wlroots=disabled
+ninja -C build -j4
+# 产物：build/src/phoc（ARM aarch64 PIE，动态链接系统 libwlroots/EGL/GLES）
+
+# 3) 安装（先备份原二进制）
+cp -a /usr/bin/phoc /usr/bin/phoc.stock
+install -m 0755 build/src/phoc /usr/bin/phoc
+/usr/bin/phoc --version        # Phoc 0.24.0 - Phone compositor
+```
+
+> 若宿主机 `libwlroots-dev` 因 `libelogind0`↔`libsystemd0` 冲突装不上
+> （本机就是这样），可以把 `*-dev` 的 `.deb` 用
+> `apt-get download` + `dpkg-deb -x` 解到独立前缀，
+> 用 `PKG_CONFIG_PATH`/`PKG_CONFIG_SYSROOT_DIR` 指向它构建——
+> 不改动运行时库。构建脚本与依赖清单见
+> [`gpu/phoc/build-phoc.sh`](phoc/build-phoc.sh)。
+
+**注意**：仓库**不提交**编译产物（`.deb`/二进制），只提交补丁与构建脚本。
+
+### 6.10.5 验收（真实 Phosh + `phoc gles2`）
+
+```text
+phoc=9996 phosh=10029 guard=10313 renderer=gles2
+fd_before=61
+open#1: phoc ALIVE fd=64
+open#2: phoc ALIVE fd=64
+open#3: phoc ALIVE fd=64
+open#4: phoc ALIVE fd=64
+open#5: phoc ALIVE fd=64
+kgx:                    phoc alive=yes fd=62
+phosh-mobile-settings:  phoc alive=yes fd=64
+vkcube-wayland:         phoc alive=yes fd=68  (timeout 8s 正常退出)
+glmark2-es2-wayland:    phoc alive=yes fd=66  (Score 161, -b :duration=1)
+phoc_same_pid=yes pid=9996 fd_final=66
+DRI3=0  assert=0
+GPU fault=0  ion fail=0  panic=0  Oops=0
+```
+
+- 连续开关「设置 → 关于」5 次，`phoc` 同一 PID，fd 61→64→66 后稳定；
+- 截图 [`test/phase2/p2_phosh_gles2_settings.png`](test/phase2/p2_phosh_gles2_settings.png)
+  显示 Graphics = `zink Vulkan 1.3(Mali-G57 (ARM_P...`；
+- 现有 `pixman` 渲染器不受影响（`shm` 分配器忽略 modifier）。

@@ -32,6 +32,12 @@ RENDERER_CONF="/etc/rmx-gpu-renderer"
 ZINK_ENV="/usr/local/share/rmx-gpu/zink-env.sh"
 RENDER_FAIL_LOG="/tmp/phoc-gles2-failure.log"
 RENDER_DECISION_LOG="/tmp/rmx-gpu-renderer.log"
+# Runtime (not just startup) crash guard for the gles2 renderer.
+CRASH_LOG="/tmp/phoc-gles2-crash.log"
+GUARD_PIDFILE="/run/rmx-phoc-guard.pid"
+GUARD_STATE="/run/rmx-phoc-guard.state"
+# Touched by stop_phosh() so the guard knows the next phoc exit is intentional.
+GUARD_STOP_FLAG="/run/rmx-phoc-guard.stop"
 
 log() { printf '[phosh] %s\n' "$*"; }
 
@@ -55,7 +61,35 @@ write_renderer() {
     log "renderer config $RENDERER_CONF = $1"
 }
 
+guard_mark_stop() {
+    mkdir -p /run 2>/dev/null || true
+    : > "$GUARD_STOP_FLAG" 2>/dev/null || true
+}
+
+guard_pid() {
+    [ -r "$GUARD_PIDFILE" ] && tr -dc '0-9' < "$GUARD_PIDFILE" 2>/dev/null || true
+}
+
+# Stop the watcher (if any) so it cannot respawn phoc while we tear down.
+guard_stop() {
+    _gp=$(guard_pid)
+    if [ -n "$_gp" ] && kill -0 "$_gp" 2>/dev/null; then
+        kill -TERM "$_gp" 2>/dev/null || true
+        _i=0
+        while [ "$_i" -lt 20 ] && kill -0 "$_gp" 2>/dev/null; do
+            sleep 0.1
+            _i=$((_i + 1))
+        done
+        kill -KILL "$_gp" 2>/dev/null || true
+    fi
+    rm -f "$GUARD_PIDFILE" 2>/dev/null || true
+}
+
 stop_phosh() {
+    # Tell the runtime guard this teardown is deliberate, then reap it before
+    # killing phoc so it can never race us into a respawn.
+    guard_mark_stop
+    guard_stop
     pkill -x phoc 2>/dev/null || true
     pkill -x phosh 2>/dev/null || true
     pkill -x squeekboard 2>/dev/null || true
@@ -71,6 +105,119 @@ stop_phosh() {
     pkill -x wvkbd-mobintl 2>/dev/null || true
     pkill -x Xwayland 2>/dev/null || true
 }
+
+# ---------------------------------------------------------------------------
+# __guard <renderer> — long-running supervisor started for a gles2 desktop.
+#
+# It waits for the phoc PID that belongs to the session we just launched and
+# then polls it.  The moment phoc disappears it reaps the exit status:
+#
+#   * intentional teardown  -> the stop flag is set (stop_phosh() always sets
+#     it before signalling phoc).  The guard just exits; no respawn.
+#   * abnormal exit         -> SIGABRT (-6/134), SIGSEGV (-11/139), any other
+#     signal, or a non-zero generic exit.  The full log is preserved to
+#     CRASH_LOG, /etc/rmx-gpu-renderer is rewritten to "pixman" (so a reboot
+#     cannot loop), and a fresh pixman desktop is started right away.  The
+#     user never sits in front of a black screen.
+# ---------------------------------------------------------------------------
+run_guard() {
+    _renderer="${1:-gles2}"
+    mkdir -p /run 2>/dev/null || true
+
+    # Never run two watchers at once.
+    _old=$(guard_pid)
+    if [ -n "$_old" ] && [ "$_old" != "$$" ] && kill -0 "$_old" 2>/dev/null; then
+        exit 0
+    fi
+    # If teardown already began while we were being spawned, stand down.
+    if [ -e "$GUARD_STOP_FLAG" ]; then
+        rm -f "$GUARD_PIDFILE"
+        exit 0
+    fi
+    echo "$$" > "$GUARD_PIDFILE" 2>/dev/null || true
+
+    # Lock onto the phoc instance belonging to this session.
+    _target=""
+    _i=0
+    while [ "$_i" -lt 120 ]; do
+        _target=$(pidof phoc 2>/dev/null | tr ' ' '\n' | head -n 1)
+        [ -n "$_target" ] && break
+        # start-phosh replaced us before phoc even appeared.
+        [ -e "$GUARD_STOP_FLAG" ] && { rm -f "$GUARD_PIDFILE"; exit 0; }
+        sleep 0.5
+        _i=$((_i + 1))
+    done
+    [ -z "$_target" ] && { rm -f "$GUARD_PIDFILE"; exit 0; }
+    echo "$_target" > "$GUARD_STATE" 2>/dev/null || true
+
+    # Poll.  /proc/<pid> vanishing is the cheapest reliable liveness test and
+    # does not need the process to be our child.
+    while :; do
+        if [ -e "$GUARD_STOP_FLAG" ]; then
+            rm -f "$GUARD_PIDFILE"
+            exit 0
+        fi
+        if [ ! -d "/proc/$_target" ]; then
+            break
+        fi
+        sleep 1
+    done
+
+    # phoc is gone.  If it was a deliberate stop we are done.
+    if [ -e "$GUARD_STOP_FLAG" ]; then
+        rm -f "$GUARD_PIDFILE"
+        exit 0
+    fi
+
+    # How it died: phoc is a grandchild through runuser -> dbus-run-session, so
+    # its wait status is not available to us.  We do not need it: every
+    # deliberate teardown (start-phosh stop/restart, reboot, poweroff) sets the
+    # stop flag via stop_phosh() before signalling phoc, and we already checked
+    # for that above.  Reaching this point without the flag therefore means
+    # phoc died abnormally (SIGABRT/SIGSEGV/other).  Conservatively restarting
+    # pixman is always preferable to leaving the user with a black screen.
+    log "gles2 phoc ($_target) disappeared unexpectedly — runtime fallback"
+    {
+        printf '=== phoc gles2 runtime crash %s ===\n' "$(date -Is 2>/dev/null || date)"
+        printf 'phoc pid was: %s\n' "$_target"
+        printf 'renderer: gles2 (WLR_RENDERER=gles2, zink/malisx2)\n'
+        printf -- '--- /tmp/phoc.log (tail 200) ---\n'
+        tail -n 200 /tmp/phoc.log 2>/dev/null
+        printf -- '\n--- /tmp/phosh.log (tail 40) ---\n'
+        tail -n 40 /tmp/phosh.log 2>/dev/null
+        printf -- '\n--- /tmp/squeekboard.log (tail 20) ---\n'
+        tail -n 20 /tmp/squeekboard.log 2>/dev/null
+        printf -- '\n--- dmesg (tail 60) ---\n'
+        dmesg 2>/dev/null | tail -n 60
+    } > "$CRASH_LOG" 2>&1 || true
+    cp -f "$CRASH_LOG" "$RENDER_FAIL_LOG" 2>/dev/null || true
+    log "crash log saved to $CRASH_LOG"
+
+    printf 'gles2 CRASHED at runtime -> pixman %s\n' "$(date -Is 2>/dev/null || date)" >> "$RENDER_DECISION_LOG"
+    write_renderer pixman || true
+
+    rm -f "$GUARD_PIDFILE" 2>/dev/null || true
+
+    # Bring a pixman desktop straight back up.  Detach from this shell so the
+    # new session is not tied to the dying one.
+    /sbin/start-phosh pixman >/tmp/start-phosh-fallback.log 2>&1 &
+    exit 0
+}
+
+# Start the watcher for a gles2 session (no-op for pixman).
+guard_start() {
+    [ "${1:-}" = "gles2" ] || return 0
+    # If a teardown slipped in between launch and here, do not arm a watcher.
+    [ -e "$GUARD_STOP_FLAG" ] && return 0
+    ( exec /sbin/start-phosh __guard gles2 ) >/dev/null 2>&1 </dev/null &
+}
+
+# __guard: internal supervisor mode invoked by guard_start(). Handled here,
+# before any preflight/teardown, so it never disturbs the live session.
+if [ "${1:-}" = "__guard" ]; then
+    run_guard "${2:-gles2}"
+    exit 0
+fi
 
 if [ "${1:-}" = "stop" ] || [ "${1:-}" = "--stop" ]; then
     echo "[phosh] stopping Phosh ..."
@@ -283,6 +430,10 @@ have_render_node() {
 # launch_phoc <renderer>   — starts phoc+phosh in the background, returns immediately.
 launch_phoc() {
     _renderer="$1"
+    # We are deliberately launching a session, so clear the "intentional
+    # teardown" marker that stop_phosh() may have left behind.  Doing it here
+    # (rather than in guard_start) keeps the flag's meaning unambiguous.
+    rm -f "$GUARD_STOP_FLAG" 2>/dev/null || true
     (
         unset XDG_SESSION_ID
         [ -w /sys/fs/cgroup/elogind/tasks ] && echo $$ > /sys/fs/cgroup/elogind/tasks 2>/dev/null || true
@@ -293,7 +444,12 @@ launch_phoc() {
 
         # zink env is sourced *as rmx* so paths and XDG_RUNTIME_DIR match the
         # session; it is a no-op for pixman.
-        exec runuser -u rmx -- env \
+        #
+        # setsid: give the compositor its own session so it is not torn down by
+        # SIGHUP when the shell that launched start-phosh (serial console, ssh,
+        # init respawn) goes away.  Without this an ordinary ssh disconnect
+        # kills phoc and looks exactly like a crash.
+        exec setsid runuser -u rmx -- env \
             WLR_RENDERER="$_renderer" \
             WLR_BACKENDS=drm,libinput \
             ${RMX_WLR_EXTRA_ENV:-} \
@@ -327,6 +483,26 @@ launch_phoc() {
             '
     ) >/tmp/phoc.log 2>&1 </dev/null &
 }
+
+# ---------------------------------------------------------------------------
+# __guard <renderer> — long-running supervisor started for a gles2 desktop.
+#
+# It waits for the phoc PID that belongs to the session we just launched and
+# then polls it.  The moment phoc disappears it reaps the exit status:
+#
+#   * intentional teardown  -> the stop flag is set (stop_phosh() always sets
+#     it before signalling phoc).  The guard just exits; no respawn.
+#   * abnormal exit         -> SIGABRT (-6/134), SIGSEGV (-11/139), any other
+#     signal, or a non-zero generic exit.  The full log is preserved to
+#     CRASH_LOG, /etc/rmx-gpu-renderer is rewritten to "pixman" (so a reboot
+#     cannot loop), and a fresh pixman desktop is started right away.  The
+#     user never sits in front of a black screen.
+
+
+# ---------------------------------------------------------------------------
+# Runtime watchdog: keeps a gles2 desktop from ever dying into a black screen.
+# ---------------------------------------------------------------------------
+# Signals the watcher that the upcoming phoc exit is intentional.
 
 # wait_phoc_up <iterations> — 0 if both phoc and phosh are alive.
 wait_phoc_up() {
@@ -382,6 +558,11 @@ if [ "$RENDERER" = "gles2" ]; then
             log "gles2 desktop is UP — keeping it"
             printf 'gles2 OK — %s\n' "$(date -Is 2>/dev/null || date)" >> "$RENDER_DECISION_LOG"
             pin_big_cores
+            # Arm the *runtime* watchdog: from now on an abnormal phoc exit at
+            # any point (not just the first few seconds) is caught, logged to
+            # /tmp/phoc-gles2-crash.log, and replaced by a pixman desktop.
+            guard_start gles2
+            log "runtime crash guard armed (log: $CRASH_LOG)"
             show_state gles2
             exit 0
         fi

@@ -1,0 +1,52 @@
+--- a/src/render.c
++++ b/src/render.c
+@@ -571,8 +571,31 @@
+   int32_t height = wl_shm_buffer_get_height (shm_buffer);
+   int32_t stride = wl_shm_buffer_get_stride (shm_buffer);
+ 
++  /*
++   * The thumbnail / private-screencopy path needs an FBO the GLES2 renderer
++   * can both render into and read back from.
++   *
++   * Upstream asks for DRM_FORMAT_MOD_INVALID here, i.e. "let the allocator
++   * pick an implicit modifier".  That is fatal on Mali-G57 + zink/malisx2:
++   * malisx2 only ever produces DRM_FORMAT_MOD_LINEAR, and Mesa's zink
++   * refuses to reinterpret an INVALID modifier as LINEAR unless the Vulkan
++   * driver is on a hard-coded allow-list (turnip/radv/llvmpipe).
++   * ARM_PROPRIETARY is not on it, so zink_resource_from_handle() bails with
++   *
++   *   zink: display server doesn't support DRI3 modifiers and driver can't
++   *         handle INVALID<->LINEAR!
++   *
++   * wlr_egl_create_image_from_dmabuf() then yields EGL_NO_IMAGE_KHR,
++   * renderer_bind_buffer() fails, and the unconditional wlr_renderer_clear()
++   * below trips wlroots' assert(r->rendering) at render/wlr_renderer.c:105
++   * and SIGABRTs the whole compositor (black screen, backlight on).
++   *
++   * Ask for LINEAR explicitly instead: it is the only modifier malisx2
++   * supports, so the import succeeds and the result is identical.  The shm
++   * allocator used by the pixman renderer ignores modifiers entirely.
++   */
+   struct wlr_drm_format_set fmt_set = {};
+-  wlr_drm_format_set_add (&fmt_set, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID);
++  wlr_drm_format_set_add (&fmt_set, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR);
+ 
+   const struct wlr_drm_format *fmt = wlr_drm_format_set_get (&fmt_set, DRM_FORMAT_ARGB8888);
+ 
+@@ -588,7 +611,15 @@
+     .height = height
+   };
+ 
+-  wlr_renderer_begin_with_buffer (self->wlr_renderer, buffer);
++  /* Never call wlr_renderer_clear() unless a buffer really got bound:
++   * wlroots asserts on r->rendering and would abort the compositor. */
++  if (!wlr_renderer_begin_with_buffer (self->wlr_renderer, buffer)) {
++    g_warning ("Could not bind buffer for thumbnail (%dx%d)", width, height);
++    wlr_buffer_drop (buffer);
++    wlr_drm_format_set_finish (&fmt_set);
++    return false;
++  }
++
+   wlr_renderer_clear (self->wlr_renderer, (float[])COLOR_TRANSPARENT);
+   wlr_surface_for_each_surface (surface, view_render_iterator, &render_data);
+ 
