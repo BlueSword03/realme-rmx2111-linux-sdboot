@@ -53,6 +53,11 @@ FBO 完整性、实测 FPS、`GL_ERROR` 以及非背景像素比例。**必须�
 | `phase2/p2_baseline_pixman.png` | `pixman` 基线桌面（1080×2400） |
 | `phase2/p2_gles2_desktop.png` | `phoc` 以 `WLR_RENDERER=gles2` 运行时的真实桌面 |
 | `phase2/p2_gles2_nomod.png` | 追加 `WLR_DRM_NO_MODIFIERS=1` 后的 `gles2` 桌面 |
+| `phase2/p2_vkcube_gles2.png` | `gles2` 会话下 `vkcube-wayland` 上屏（fd 修复后） |
+| `phase2/p2_settings_graphics.png` | 设置 → 关于 → Graphics 显示 `zink Vulkan 1.3(Mali-G57 ...)` |
+| `phase2/p2_settings_graphics_software.png` | 对照：会话缺 zink 环境时显示 `Software Rendering` |
+| `phase2/p2_settings_pixman.png` | 收尾 `pixman` 桌面下的 About 页（`Software Rendering`，符合预期） |
+| `phase2/p2_final_run.log` | 最终一轮 fd / glmark2 / vkcube 原始日志 |
 | `phase2/p2_final_pixman_desktop.png` | 收尾时恢复的安全 `pixman` 桌面 |
 
 说明见 [`../README.md`](../README.md) §6。

@@ -1,0 +1,55 @@
+=== FINAL 09:52:42 phoc=4738 ===
+FD_START=50
+anon_inode   10
+dev_other    6
+dmabuf       8
+dri          10
+ion          1
+mali         1
+other        3
+socket       11
+== glmark2-es2-wayland (full, 27 scenes) ==
+GLMARK_RC=0 ELAPSED=336s
+FD_AFTER_GLMARK=55
+anon_inode   11
+dev_other    6
+dmabuf       12
+dri          10
+ion          1
+mali         1
+other        3
+socket       11
+    GL_VENDOR:      Mesa
+    GL_RENDERER:    zink Vulkan 1.3(Mali-G57 (ARM_PROPRIETARY))
+    GL_VERSION:     OpenGL ES 2.0 Mesa 25.0.7-2~bpo12+1
+                                  glmark2 Score: 214
+== vkcube-wayland run 1 (10s) ==
+FD_AFTER_VKCUBE1=57
+== vkcube-wayland run 2 (10s) ==
+FD_AFTER_VKCUBE=57
+anon_inode   11
+dev_other    6
+dmabuf       14
+dri          10
+ion          1
+mali         1
+other        3
+socket       11
+vk1 too-many=0
+vk2 too-many=0
+--- vk1 ---
+[rmx-vk] AllocMem IMPORT (export stripped) type=0 fd=13 (/dmabuf:) -> r=0
+[rmx-vk] AllocMem IMPORT (export stripped) type=0 fd=11 (/dmabuf:) -> r=0
+[rmx-vk] AllocMem IMPORT (export stripped) type=0 fd=18 (/dmabuf:) -> r=0
+[rmx-vk] AllocMem IMPORT (export stripped) type=0 fd=21 (/dmabuf:) -> r=0
+--- vk2 ---
+[rmx-vk] AllocMem IMPORT (export stripped) type=0 fd=13 (/dmabuf:) -> r=0
+[rmx-vk] AllocMem IMPORT (export stripped) type=0 fd=11 (/dmabuf:) -> r=0
+[rmx-vk] AllocMem IMPORT (export stripped) type=0 fd=18 (/dmabuf:) -> r=0
+[rmx-vk] AllocMem IMPORT (export stripped) type=0 fd=21 (/dmabuf:) -> r=0
+FD_IDLE=57
+PHOC_ALIVE=4738
+shim hits=61614
+phoc mesa errors=0
+phoc critical=0
+=== DONE 09:58:50 ===

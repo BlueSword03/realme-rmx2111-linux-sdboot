@@ -61,3 +61,6 @@ boot-switch/android/gradle/.gradle/
 boot-switch/android/gradle/app/build/
 boot-switch/android/gradle/build/
 boot-switch/android/gradle/local.properties
+
+# ---- GPU shim 构建产物（源码入库，.so 不入库）----
+gpu/zink_sync_shim/*.so

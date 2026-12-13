@@ -23,6 +23,23 @@ export RMX_EXPORT_MIN=${RMX_EXPORT_MIN:-0}
 export MESA_LOADER_DRIVER_OVERRIDE=zink
 export GALLIUM_DRIVER=zink
 
+# ---- dma-buf sync-file shim (MTK 4.14) --------------------------------
+# Mesa 25.0.7 zink calls DMA_BUF_IOCTL_EXPORT_SYNC_FILE and returns early
+# WITHOUT close(fd) when the kernel answers ENOTTY; this 4.14 mtk kernel
+# does not implement that ioctl, so every frame leaks one dma-buf fd in the
+# compositor (53 -> 1020, EMFILE).  The shim (gpu/zink_sync_shim/) makes
+# that specific ioctl report "no sync file" so Mesa follows its success
+# path and closes the fd.  It only touches dma-buf fds whose sync-file
+# ioctl the kernel really does not implement; disable with
+# RMX_NO_DMABUF_SYNC_SHIM=1 or by unsetting LD_PRELOAD.
+if [ -r /usr/local/lib/librmx_dmabuf_sync.so ] && [ -z "${RMX_NO_DMABUF_SYNC_SHIM:-}" ]; then
+    case "${LD_PRELOAD:-}" in
+        *librmx_dmabuf_sync.so*) ;;
+        "") export LD_PRELOAD=/usr/local/lib/librmx_dmabuf_sync.so ;;
+        *)  export LD_PRELOAD=/usr/local/lib/librmx_dmabuf_sync.so:$LD_PRELOAD ;;
+    esac
+fi
+
 # 可选：隔离前缀 Mesa（/opt/mesa-zink）。不设则用系统 backports 版。
 if [ -n "${RMX_MESA_PREFIX:-}" ]; then
     _rmx_mp=$RMX_MESA_PREFIX
