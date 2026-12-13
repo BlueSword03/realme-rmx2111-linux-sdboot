@@ -13,14 +13,14 @@ realme V5（RMX2111 / MT6853 / 天玑 720）的 **SD 卡无损双系统 Linux** 
 | 能力 | 状态 | 说明 |
 |---|---|---|
 | **内核与启动链** | ✅ | 自编内核构建 **`#12`**（`4.14.186-by-sanba-coolapk@sanba`，`CONFIG_VT=y` + `KVM` + cmdline 隔离）；源码含 **9 项 SD-Boot 补丁**（`#1–#5` @ `8dcf558cb`、`#6–#9` @ `8dddbad10`）+ KVM 线独立补丁（`8156faa45`，不计入 9 项），均已入内核仓库版本控制，详见 [kernel-patches/README.md](kernel-patches/README.md)。注意区分：**`#12` 是内核构建编号，9 项补丁是叠加在该构建源码上的修改集** |
-| **Android 13 ↔ Debian 12 双系统切换** | ✅ | 双端一键切换工具链（[boot-switch/README.md](boot-switch/README.md)），32 MiB 全量 SHA256 校验，双端均已同步至内核 `#12`；**v1.2**：Android App 升级 Material Design 3（Gradle 构建，APK ~9.5 MiB）、Linux GTK3 界面文字重影修复 |
+| **Android 13 ↔ Debian 12 双系统切换** | ✅ | 双端一键切换工具链（[boot-switch/README.md](boot-switch/README.md)），32 MiB 全量 SHA256 校验，Linux 侧已升级至内核 `#13`（`boot_linux.img` = `ec0a762b…`，Android 侧仍为 `#12` 系统）；**v1.2**：Android App 升级 Material Design 3（Gradle 构建，APK ~9.5 MiB）、Linux GTK3 界面文字重影修复 |
 | **Debian 12 (`bookworm`, `arm64`) + Phosh 0.24** | ✅ | 4090 MiB FAT32 兼容 ext4 rootfs（可用 ~1.8 GiB）、`phoc` 0.24 绑 A76 大核、XWayland、`squeekboard`、GNOME Settings 43.6、中英 Locale |
 | **显示、背光、DPMS 与多点触控** | ✅ | 原生 DRM/KMS 1080×2400 @60Hz、标准 `/sys/class/backlight/lcd-backlight` + 自动亮度、电源键真硬件 DSI 息屏/亮屏与长按关机菜单、Novatek 触屏全正常 |
 | **无线网络（Wi-Fi + 蓝牙 5.2 + USB RNDIS）** | ✅ | 2.4G/5G 80MHz Wi-Fi（NetworkManager，5 GHz 80 MHz 链路协商速率 390 Mbps，非 iperf 吞吐）、蓝牙 5.2（`/dev/stpbt` ↔ `/dev/vhci` + BlueZ + A2DP + `rmx-rfkill-daemon`）、USB RNDIS/串口共存 |
 | **音频（扬声器 / 麦克风 / 3.5mm 耳机 / 蓝牙）** | ✅ | ALSA UCM2（`mt6853-mt6359`）+ PipeWire/WirePlumber + `rmx-jack-daemon` 3/4 段耳机自动热切换 + `mpv` 热切换播放 |
 | **传感器、震动与手电筒** | ✅ | `rmx-sensor-proxy` 桥接 `/dev/hf_manager`（四方向自动旋转 + 环境光自动亮度 + 倾斜补偿指南针 + 距离传感器）、`feedbackd` 线性马达震动、MT6360 后置手电筒 |
 | **电源与电池** | ✅ | `oplus_charger.std_psy=1` 标准 Linux ABI + `upower` + `rmx-lowbatt-guard` 低电安全关机（深度休眠 S3 暂搁置） |
-| **GPU 3D 硬件加速 (Mali-G57)** | 🟡 | **Phase 0 已实机通过**：`/dev/mali0` 返回 `11.31`，开源 `malisx2` 0.7.0 直连 `/dev/mali0` 跑通 Vulkan 1.3。**Phase 1 实机验收部分通过（2026-12-13）**：`rmx_zink_layer` + ION 版 `vulkan-wsi-layer` 已部署，`VK_KHR_wayland_surface`/`VK_KHR_swapchain` 已暴露，ION dma-buf 零拷贝实测通过；Zink 以 `GL_RENDERER=zink Vulkan 1.3(Mali-G57)` 渲染 3D 并**成功上屏**（1080×2400 实测 21–26 FPS）。**Mesa 已升级**：22.3.6 → `bookworm-backports` **25.0.7**（`libc6` 未动），原 `zink_dri.so` 的 Wayland EGL window surface `eglMakeCurrent` 空指针 SIGSEGV **已消除**，`glmark2-es2-wayland` exit 139 → exit 0（见 [gpu/mesa/README.md](gpu/mesa/README.md)）。**仍待 Phase 2**：原生 `vkcube-wayland` 上屏被 `phoc` 的 pixman（无 `zwp_linux_dmabuf_v1`）与内核 `mtk_drm` 缺 `DRIVER_RENDER`（无 render node）阻塞。产物与完整步骤已入库 [gpu/README.md](gpu/README.md)；桌面当前仍走 Pixman/Cairo 软渲染（见 [HARDWARE_MATRIX.md](HARDWARE_MATRIX.md)）|
+| **GPU 3D 硬件加速 (Mali-G57)** | 🟢 | **Phase 2 主体完成**（2026-12-13，内核 `#13`）：补丁 `#10`（`d9c2c9222`）用 cmdline `rmx_drm_render=1` 按需开启 `DRIVER_RENDER`，`/dev/dri/renderD128` 已出现且 `rmx` 可读写；`phoc` 以 `WLR_RENDERER=gles2` 点亮并暴露 **`zwp_linux_dmabuf_v1`**(v4)；`glmark2-es2-wayland` 完整跑出 **Score 485**（`zink Vulkan 1.3(Mali-G57)`，1080×2400 上屏）。**遗留阻塞**：`malisx2` import→re-export 路径泄漏 fd（`phoc` 跑完一次 glmark2 后 53→1020），之后 `vkcube-wayland` 必现 `Too many open files`。默认桌面保持安全 `pixman`；`gles2` 为 opt-in，`start-phosh` 带失败自动回退。详见 [gpu/README.md](gpu/README.md) §6 |
 
 ---
 
@@ -53,7 +53,7 @@ linux_port-sdboot/
 │   ├── wmt-init.c              MT6853 CONSYS/WMT 初始化与 patch 守护进程
 │   ├── rndis-host.sh           宿主机 USB RNDIS 网卡配置脚本
 │   └── build/, out/            构建产物（不入库）
-├── gpu/                        GPU Phase 1：rmx_zink_layer + ION 版 vulkan-wsi-layer
+├── gpu/                        GPU Phase 1/2：rmx_zink_layer + ION 版 vulkan-wsi-layer + 补丁与 phase2 截图
 │   ├── README.md               拉取 / 编译 / 安装 / 实机验收数据与阻塞点
 │   ├── mesa/                   Mesa 22.3.6 → 25.0.7 升级记录 + 隔离前缀构建脚本
 │   ├── install.sh              一键安装（udev + 层 + ICD + zink-env）
@@ -113,7 +113,7 @@ sudo /usr/local/sbin/boot-switch to-android
 
 | 项目 | 参数 / 约定 |
 |---|---|
-| 内核 cmdline 开关（`#12`） | `oplus_charger.std_psy=1`（标准电源 ABI）、`leds_mtk_disp.std_bl=1`（标准背光类）、`rmx_linux_dpms=1`（真硬件息屏与触屏唤醒恢复） |
+| 内核 cmdline 开关（`#13`） | `oplus_charger.std_psy=1`（标准电源 ABI）、`leds_mtk_disp.std_bl=1`（标准背光类）、`rmx_linux_dpms=1`（真硬件息屏与触屏唤醒恢复）、`rmx_drm_render=1`（按需开启 `DRIVER_RENDER` → `/dev/dri/renderD128`，补丁 `#10`） |
 | 显示 | DRM `card0`，`DSI-1` 1080×2400 @60/90Hz，scale 3.0，屏蔽 `Writeback-1/2` |
 | 背光 | `/sys/class/backlight/lcd-backlight/brightness`（上限 `4095`，软件保底 `40` 防黑屏） |
 | 触摸 | `/dev/input/event2`（`touchpanel`），需 `fix-touch-abs` + `61-rmx2111-touch.rules` 修正 `ABS_MT_WIDTH_MAJOR` |
@@ -123,7 +123,7 @@ sudo /usr/local/sbin/boot-switch to-android
 | 手电筒 | MT6360 `/dev/flashlight`（关闭 fd 时内核自动熄灭，需由 `rmx-torch` 后台驻留持有 fd） |
 | 无线 | Wi-Fi `wmt-init` + `gen4m`；蓝牙 `/dev/stpbt` ↔ `/dev/vhci`（`rmx-bt-bridge`） |
 | 网络 | USB RNDIS `192.168.42.2`（`enx021122334466` / metric 1000）与 Wi-Fi（metric 600）共存 |
-| GPU | `/dev/mali0`（Mali-G57 MC3，`mali valhall r32p1-01eac0`，JM `11.31`）；Phase 0 已通过；Phase 1 实机部分通过（Zink 3D 上屏 21–26 FPS；Mesa 升至 bookworm-backports 25.0.7，window surface 段错误已修；原生 WSI 上屏仍被 pixman/无 render node 阻塞），见 [gpu/README.md](gpu/README.md) 与 [gpu/mesa/README.md](gpu/mesa/README.md) |
+| GPU | `/dev/mali0`（Mali-G57 MC3，`mali valhall r32p1-01eac0`，JM `11.31`）+ `/dev/dri/renderD128`（内核 `#13`）；malisx2 Vulkan 1.3，Mesa 25.0.7 zink；`phoc gles2` 可用（需 `WLR_DRM_NO_MODIFIERS=1`），`glmark2-es2-wayland` Score 485；`vkcube-wayland` 受 malisx2 fd 泄漏阻塞。见 [gpu/README.md](gpu/README.md)、[gpu/mesa/README.md](gpu/mesa/README.md) |
 | 内存 | 7579 MB 总量 |
 
 ---

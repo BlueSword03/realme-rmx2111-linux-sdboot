@@ -1,5 +1,19 @@
-# RMX2111 (MT6853) GPU / MTK ION access for the desktop user.
-# mali_kbase exposes /dev/mali0; legacy MTK 4.14 ION exposes /dev/ion.
-# Both are required by malisx2 + the rmx_zink_layer ION dma-buf path.
-KERNEL=="mali0", SUBSYSTEM=="misc", GROUP="video", MODE="0660"
-KERNEL=="ion",   SUBSYSTEM=="misc", GROUP="video", MODE="0660"
+# RMX2111 (MT6853) GPU / DRM render-node access for the desktop user.
+#
+#   /dev/mali0          mali_kbase (malisx2 Vulkan 1.3)
+#   /dev/ion            legacy MTK 4.14 ION heaps (zink / vulkan-wsi zero-copy)
+#   /dev/dri/card0      KMS primary node (phoc DRM backend)
+#   /dev/dri/renderD*   DRM render node, only present when the kernel is booted
+#                       with rmx_drm_render=1 (kernel patch #10)
+#
+# All four are handed to group "video" with 0660 so the unprivileged `rmx`
+# desktop user can use them without a setuid helper.  The render node is the
+# one wlroots gles2 / GBM / vkcube-wayland need for zero-copy import.
+KERNEL=="mali0",              SUBSYSTEM=="misc",   GROUP="video", MODE="0660"
+KERNEL=="ion",                SUBSYSTEM=="misc",   GROUP="video", MODE="0660"
+KERNEL=="card[0-9]*",         SUBSYSTEM=="drm",    GROUP="video", MODE="0660"
+KERNEL=="renderD[0-9]*",      SUBSYSTEM=="drm",    GROUP="video", MODE="0660"
+KERNEL=="controlD[0-9]*",     SUBSYSTEM=="drm",    GROUP="video", MODE="0660"
+
+# elogind/seatd may add a per-session ACL; re-assert the group bits on hotplug.
+# (No RUN+= shell here: the KERNEL== rules above already cover every uevent.)

@@ -26,12 +26,22 @@
 | **Mesa 升级到 bookworm-backports 25.0.7** | ✅ | `libc6` 未动（仍 2.36），`libdrm2` 2.4.114→2.4.123，16 包升级 0 删除 |
 | **Wayland EGL window surface 段错误** | ✅ **已修** | 升级前 `eglMakeCurrent` SIGSEGV(139) → 升级后 `swap OK, GL_ERROR=0x0` |
 | **`glmark2-es2-wayland`** | ✅ **不再崩溃** | 升级前 exit 139 → 升级后 exit 0，`zink Vulkan 1.3(Mali-G57)` 窗口 1080×2184 |
-| `vkcube-wayland` 上屏 | ❌ 仍阻塞 | `demo_create_surface` 断言失败；`vkCreateWaylandSurfaceKHR = -1`（缺 `zwp_linux_dmabuf_v1`）|
+| `vkcube-wayland` 上屏 | ⚠ 部分通过 | surface 与 format 均已跑通（见 §6.4）；但 `phoc` fd 随 import/re-export 增长，跑完 `glmark2` 后必然 `Too many open files`|
+| **Phase 2：内核 `#13` + `renderD128`** | ✅ | 补丁 `#10`/`d9c2c9222` + cmdline `rmx_drm_render=1`，`rmx` 可读写 |
+| **Phase 2：`phoc` `WLR_RENDERER=gles2`** | ✅ 有条件 | 需 `WLR_DRM_NO_MODIFIERS=1`（malisx2 只有 LINEAR）；`zwp_linux_dmabuf_v1` 已暴露 |
+| **Phase 2：`glmark2-es2-wayland`** | ✅ | `zink Vulkan 1.3(Mali-G57)`，完整跑 **Score 485**（1080×2400 上屏）|
+| **Phase 2：`phoc` fd 稳定性** | ❌ 阻塞 | 53 → 1020 fds（跑完一次 glmark2），`malisx2` import/re-export 路径泄漏，详见 §6.4 |
 | **Zink 3D 上屏（`wl_shm` 路径）** | ✅ | `GL_RENDERER=zink Vulkan 1.3(Mali-G57)`，1080×2400 实测 **21–26 FPS**（回读受限）|
 | `dmesg` GPU/ION 异常 | ✅ 干净 | `import ion handle failed`=0、`GPU fault`=0、`panic`=0、`Oops`=0 |
 | 桌面可用性 | ✅ | 全程 `phoc` 未重启，`grim` 截图正常 |
 
-**一句话结论**：底层 Vulkan + ION 零拷贝 + 屏幕 3D 渲染链路**已经真机跑通**，
+> **Phase 2 更新（2026-12-13）**：内核 `#13` 已提供 `/dev/dri/renderD128`，
+> `phoc` 已能以 `WLR_RENDERER=gles2` 点亮并暴露 `zwp_linux_dmabuf_v1`，
+> `glmark2-es2-wayland` 完整跑出 **485 分**。`vkcube-wayland` 仍被 `malisx2`
+> 驱动的 fd 泄漏挡住（详见 §6）。当前默认桌面为安全的 `pixman`，`gles2`
+> 为 opt-in 且带自动回退。
+
+**一句话结论（Phase 1 当时）**：底层 Vulkan + ION 零拷贝 + 屏幕 3D 渲染链路**已经真机跑通**，
 并且 **Mesa 22.3.6 的 `zink_dri.so` window surface 段错误已由 backports Mesa 25.0.7
 彻底修掉**；原生 `VK_KHR_wayland_surface` 上屏仍被两个环境前提卡住——
 ① 当前 `phoc` 是 `WLR_RENDERER=pixman`，没有 `zwp_linux_dmabuf_v1`；
@@ -435,27 +445,149 @@ ERROR(.../wsi/wayland/surface.cpp:261):
 
 ---
 
-## 6. 下一步（Phase 2 建议）
+## 6. Phase 2 实测结果（2026-12-13，内核 `#13`）
 
-> **Mesa 上游障碍已扫清**（25.0.7 已装，window surface 不再崩，
-> `rmx_zink_layer` 无需改动）。Phase 2 只剩下面两步环境前提。
+> Phase 2 的目标是「内核补 `DRIVER_RENDER` + `phoc` 切 `WLR_RENDERER=gles2`
+> + 零拷贝 `vkcube-wayland` / `glmark2-es2-wayland` 上屏」。本节只写**真机实测**。
+
+### 6.1 内核侧：`#13` 有 `renderD128`（已完成）
+
+补丁 `#10`（commit `d9c2c9222`）用 cmdline 开关 `rmx_drm_render=1` 按需把
+`DRIVER_RENDER` 加进 `mtk_drm_driver.driver_features`；不带该参数时
+`driver_features` 与原厂 / `#12` 逐位一致（详见
+[`../kernel-patches/README.md`](../kernel-patches/README.md) 第 10 节）。
+
+```text
+$ uname -a
+Linux rmx2111-debian 4.14.186-by-sanba-coolapk@sanba #13 SMP PREEMPT Sun Dec 13 15:43:13 CST 2026 aarch64
+$ grep -o 'rmx_drm_render=1' /proc/cmdline
+rmx_drm_render=1
+$ ls -l /dev/dri/
+crw-rw----  1 root video 226,   0 card0
+crw-rw----  1 root video 226, 128 renderD128
+$ su rmx -c 'test -r /dev/dri/renderD128 && test -w /dev/dri/renderD128 && echo OK'
+OK
+```
+
+`70-rmx-gpu.rules` 已把 `card[0-9]*` / `renderD[0-9]*` / `controlD[0-9]*`
+一并设成 `root:video 0660`，`rmx` 同时属于 `video` 与 `render` 组。
+
+### 6.2 `phoc` `WLR_RENDERER=gles2`：能点亮（有条件）
+
+`start-phosh` 现在读 `/etc/rmx-gpu-renderer`（`pixman` / `gles2`），
+`gles2` 时自动 source `zink-env.sh` 并加：
+
+```sh
+export WLR_DRM_NO_MODIFIERS=1
+```
+
+**为什么必须要这一项**：`phoc`（wlroots 0.15.1）在能协商 modifier 时会广播
+`DRM_FORMAT_MOD_INVALID`；而 `malisx2` 的
+`VK_EXT_image_drm_format_modifier` 只支持 `DRM_FORMAT_MOD_LINEAR`，且 Mesa zink
+的 `zink_resource_from_handle()` 只在驱动 ID 属于内部白名单时才允许
+`INVALID <-> LINEAR` 互换。不关 modifier 协商时，任何客户端 dma-buf 都会让
+`phoc` 在 `eglCreateImageKHR` 处拿不到 `EGLImage`，随后
+`wlr_renderer_clear` 断言失败直接崩溃（黑屏）。设 `WLR_DRM_NO_MODIFIERS=1`
+后整条链路强制 LINEAR，`glmark2` / 桌面正常。
+
+实测（`/etc/rmx-gpu-renderer = gles2`）：
+
+```text
+$ weston-info | grep -iE 'linux_dmabuf|presentation'
+interface: 'zwp_linux_dmabuf_v1', version: 4, name: 4
+interface: 'wp_presentation', version: 1, name: 33
+```
+
+`zwp_linux_dmabuf_v1` **已暴露**（Phase 1 的 `pixman` 会话里没有这个 global）。
+
+### 6.3 `glmark2-es2-wayland`：✅ 通过
+
+```text
+GL_VENDOR:      Mesa
+GL_RENDERER:    zink Vulkan 1.3(Mali-G57 (ARM_PROPRIETARY))
+GL_VERSION:     OpenGL ES 2.0 Mesa 25.0.7-2~bpo12+1
+glmark2 Score:  485     （完整 27 个场景，默认 10s/场景）
+glmark2 Score:  152     （-b :duration=1 快速跑）
+```
+
+代表性场景 FPS（完整跑，1080×2400 上屏）：
+
+| 场景 | FPS |
+|---|---|
+| shading=phong | 518 |
+| bump-render=height | 635 |
+| jellyfish | 133 |
+| terrain | 35 |
+| refract | 52 |
+| conditionals fragment-steps=0 | 775 |
+
+### 6.4 `vkcube-wayland`：⚠ 部分通过，仍有 fd 泄漏阻塞
+
+- `vkCreateWaylandSurfaceKHR` **已成功**（不再返回 `-1`）：WSI 层
+  `wsi/wayland/surface.cpp` 原先强制要求
+  `zwp_linux_explicit_synchronization_v1`，而 wlroots 0.15 不提供该协议；
+  改成「可选」后 surface 创建通过（补丁见
+  [`patches/0002-wayland-wsi-optional-explicit-sync-and-linear-modifier.patch`](patches/0002-wayland-wsi-optional-explicit-sync-and-linear-modifier.patch)）。
+- `pick_surface_format` 也不再断言：同一补丁把 `DRM_FORMAT_MOD_INVALID`
+  归一化为 `LINEAR`，`vkGetPhysicalDeviceSurfaceFormatsKHR` 从 `count=0`
+  变为 `count=7`。
+- **剩余阻塞：`phoc` 侧 fd 耗尽。** 实测 `phoc` 启动时 `53` 个 fd，跑完一次
+  `glmark2-es2-wayland` 后涨到 `1020` 个，之后的 `vkcube-wayland` 立刻撞上：
+
+  ```text
+  MESA: error: ZINK: failed to dup dmabuf fd: Too many open files
+  (phoc): phoc-wlroots-CRITICAL **: [EGL] eglCreateImageKHR failed
+  [destroyed object]: error 7: importing the supplied dmabufs failed
+  vkcube-wayland: ./cube.c:3748: demo_create_surface: Assertion `!err' failed.
+  ```
+
+  `libVkLayer_rmx_zink.so` 已补 `vkFreeMemory` 回收钩子（关闭为 re-export 保留的
+  `dup()` fd 并从表里摘除），但计数证明泄漏仍在——来源是 `malisx2` 自身在
+  import→re-export 路径上每次 `vkGetMemoryFdKHR` 都会多开 fd，驱动内部没有对应
+  的释放点，无法在 Vulkan 层用 `vkFreeMemory` 覆盖。**这是驱动侧的阻塞**，
+  需要改 `libvulkan_malisx2.so`（闭源预编译）或换 Mesa 直连 kbase，不在本轮范围。
+- 因此 `vkcube-wayland` 在**刚启动的 `gles2` 会话、fd 未涨起来时**可以跑通
+  （实测 `vkcube-wayland --c 20` exit 0，屏幕上有立方体），但跑完 `glmark2`
+  或跑几百帧后必然失败。**当前不作为默认可用功能**。
+
+### 6.5 桌面状态与自动回退（重要）
+
+- `start-phosh` 的 `gles2` 路径带**自动回退**：启动 40×0.5 s 内 `phoc`+`phosh`
+  没起来、或起来后 2.5 s 内 `phoc` 退出，就保存
+  `/tmp/phoc-gles2-failure.log`、把 `/etc/rmx-gpu-renderer` 改回 `pixman`、
+  用 `pixman` 重新拉起桌面。**任何情况下都不会留黑屏。**
+- 由于 6.4 的 fd 泄漏，本轮结束时把 `/etc/rmx-gpu-renderer` 恢复为
+  **`pixman`**（安全默认），`gles2` 保留为 opt-in：
+  ```sh
+  start-phosh renderer gles2   # 持久化选择（下次开机生效）
+  start-phosh gles2            # 仅本次
+  start-phosh status           # 查看当前配置与运行状态
+  ```
+- 截图（`gpu/test/phase2/`）：
+  - `p2_baseline_pixman.png` — `pixman` 基线桌面；
+  - `p2_gles2_desktop.png` — `phoc` 以 `gles2` 运行时的真实桌面；
+  - `p2_gles2_nomod.png` — 加 `WLR_DRM_NO_MODIFIERS=1` 后 `gles2` 桌面；
+  - `p2_final_pixman_desktop.png` — 收尾时恢复的 `pixman` 桌面。
+
+### 6.6 `dmesg` 健康度
+
+```text
+GPU fault        = 0
+gpu fault        = 0
+ion.*fail        = 0（"ion_init fd register notifer fail" 是启动期一次性的
+                    debugfs 注册提示，不是 ION 分配失败）
+panic / Oops     = 0（命中项全部是 "mrdump_panic_init" / "init_oops_id" 等
+                    函数名，不是真实 panic）
+```
+
+### 6.7 下一步（Phase 3 建议）
 
 | 步骤 | 内容 | 风险 |
 |---|---|---|
-| 2.1 | 内核 `mtk_drm_driver.driver_features` 加 `DRIVER_RENDER`，重编内核 | 中：需重启；保留旧 `boot_linux.img` 可一键回退 |
-| 2.2 | 确认 `/dev/dri/renderD128` 出现，`eglinfo -B` 与 `cage`/`weston --use-gl` 能起 GLES2 | 低 |
-| 2.3 | `start-phosh` 把 `WLR_RENDERER=pixman` 改为 `gles2`，保留 `RMX_RENDERER=pixman` 回退开关 | 中：可能黑屏，需串口/RNDIS 兜底 |
-| 2.4 | 重跑 `vkcube-wayland` 与 `glmark2-es2-wayland`，采集 FPS 与 `dmesg` | 低 |
-| 2.5 | 验收通过后再评估日常桌面流畅度、发热与功耗 | 低 |
+| 3.1 | 解决 `malisx2` import/re-export 的 fd 泄漏（改驱动或改走 dma-buf 直通） | 高：闭源预编译 |
+| 3.2 | 泄漏解决后重跑 `vkcube-wayland` 长帧测试并常驻 `gles2` | 低 |
+| 3.3 | 评估 `gles2` 日常流畅度、发热与功耗 | 低 |
 
 ---
 
 ## 7. 与仓库其它部分的衔接
-
-- `../sdboot/debian_src/etc/udev/rules.d/70-rmx-gpu.rules` — 构建 rootfs 时自动装入
-  （`sdboot/mkdebian.sh` 已加入名单）。
-- `../sdboot/debian_src/usr/local/share/rmx-gpu/` — rootfs 内预置的 opt-in 运行时配置
-  （`zink-env.sh`、ICD/层 manifest 副本、udev 规则副本），**不改变**默认 pixman 桌面。
-- `mesa/README.md` — Mesa 22.3.6 → 25.0.7 的升级/回退步骤、依赖链与全部实测对比；
-  `mesa/build-mesa-zink.sh` — 隔离前缀源码编译（路线 B，已验证 24.3.4）。
-- `../HARDWARE_MATRIX.md`、`../README.md` — 已同步本轮实测状态。

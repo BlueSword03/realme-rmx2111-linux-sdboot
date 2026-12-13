@@ -1,6 +1,6 @@
 # 内核源码补丁记录
 
-下文的 **9 项补丁（`#1–#9`）已全部纳入内核仓库
+下文的 **10 项补丁（`#1–#10`）已全部纳入内核仓库
 `sanba0519-OPPO-Realme_kernel_4.14_MT6853` 的 git 版本控制**，
 不再需要手工打补丁：
 
@@ -142,6 +142,48 @@ typedef int vm_fault_t;
 
 ---
 
+## 10. 按需开启 `DRIVER_RENDER`（`rmx_drm_render=1`）— `/dev/dri/renderD128`
+
+**文件**：`drivers/gpu/drm/mediatek/mtk_drm_drv.c`
+
+**提交**：**`d9c2c9222`**（2026-12-13，`rmx2111-linux: 补丁 #10 —— cmdline 开关按需开启
+DRIVER_RENDER（/dev/dri/renderD128）`），内核 **`#13`** 即由该提交编译。
+
+**原因**：`mtk_drm_driver.driver_features` 原为
+`DRIVER_MODESET | DRIVER_GEM | DRIVER_PRIME | DRIVER_ATOMIC`，没有 `DRIVER_RENDER`。
+`drm_dev_alloc()` 因此从不分配 render minor，`/dev/dri/renderD128` 永远不存在；
+wlroots 的 `gles2` 渲染器 / GBM / `vkcube-wayland` 拿不到 render 节点，
+`libvulkan_malisx2` 也就没有可用的 dma-buf 导出路径。
+
+**改法（保持零影响隔离）**：
+- 新增 `core_param(rmx_drm_render, ...)`，默认 `0`；
+- 只在 `mtk_drm_bind()` 里、`drm_dev_alloc()` **之前**调用
+  `mtk_drm_apply_render_feature()`，当且仅当 cmdline 带 `rmx_drm_render=1` 时
+  执行 `mtk_drm_driver.driver_features |= DRIVER_RENDER`；
+- 不带该参数时 `driver_features` 与原厂 / `#12` **逐位一致**，render minor
+  既不分配也不注册，原厂 Android 13 使用同一个 `#13` 内核时零行为差异。
+
+**ioctl 核查结论（无需改动）**：`mtk_ioctls[]` 中 GEM/PRIME 相关项已带
+`DRM_RENDER_ALLOW`；核心 ioctl 在 `drivers/gpu/drm/drm_ioctl.c` 里同样已带：
+`DRM_IOCTL_VERSION`（`DRM_UNLOCKED|DRM_RENDER_ALLOW|DRM_CONTROL_ALLOW`）、
+`DRM_IOCTL_GET_CAP`、`DRM_IOCTL_GEM_CLOSE`、
+`DRM_IOCTL_PRIME_HANDLE_TO_FD`、`DRM_IOCTL_PRIME_FD_TO_HANDLE`。
+
+**实机验证（内核 `#13`）**：
+```text
+$ uname -a
+Linux rmx2111-debian 4.14.186-by-sanba-coolapk@sanba #13 SMP PREEMPT ... aarch64
+$ grep -o 'rmx_drm_render=1' /proc/cmdline
+rmx_drm_render=1
+$ ls -l /dev/dri/
+crw-rw----  1 root video 226,   0 card0
+crw-rw----  1 root video 226, 128 renderD128
+$ su rmx -c 'test -r /dev/dri/renderD128 && test -w /dev/dri/renderD128 && echo OK'
+OK
+```
+
+---
+
 ## 应用方式
 
 **首选：直接 checkout 内核仓库里的提交**
@@ -149,7 +191,7 @@ typedef int vm_fault_t;
 ```bash
 K=/home/bluesword/Projects/Realme_V5/sanba0519-OPPO-Realme_kernel_4.14_MT6853
 cd "$K"
-git log --oneline -n 4        # 应能看到 2945fc106 / 8156faa45 / 8dcf558cb / 8dddbad10
+git log --oneline -n 5        # 应能看到 d9c2c9222 / 2945fc106 / 8156faa45 / 8dcf558cb / 8dddbad10
 git show 8dcf558cb --stat     # 补丁 #1–#5
 git show 8dddbad10 --stat     # 补丁 #6–#9
 ```
@@ -181,9 +223,12 @@ grep -n "oplus_charger.std_psy"        $K/drivers/power/oplus/oplus_charger.c
 grep -n "leds_mtk_disp.std_bl"         $K/drivers/misc/mediatek/leds/leds-mtk-disp.c
 grep -n "rmx_linux_dpms"               $K/drivers/gpu/drm/mediatek/mtk_dsi.c
 grep -n "if (!evdata || !evdata->info)" $K/drivers/video/backlight/backlight.c
+
+# #10
+grep -n "rmx_drm_render"              $K/drivers/gpu/drm/mediatek/mtk_drm_drv.c
 ```
 
-九处都应该有条输出。
+十处都应该有条输出。
 
 ---
 

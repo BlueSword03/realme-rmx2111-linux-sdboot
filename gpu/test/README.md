@@ -45,3 +45,14 @@ FBO 完整性、实测 FPS、`GL_ERROR` 以及非背景像素比例。**必须�
 `WLR_RENDERER=pixman`，不提供 `zwp_linux_dmabuf_v1`（详见 `../README.md`
 的「阻塞点」）。这条路径证明的是 **GPU 光栅化 + 屏幕上屏**，不是
 **dmabuf 直通合成**。
+
+## Phase 2 截图（`phase2/`）
+
+| 文件 | 内容 |
+|---|---|
+| `phase2/p2_baseline_pixman.png` | `pixman` 基线桌面（1080×2400） |
+| `phase2/p2_gles2_desktop.png` | `phoc` 以 `WLR_RENDERER=gles2` 运行时的真实桌面 |
+| `phase2/p2_gles2_nomod.png` | 追加 `WLR_DRM_NO_MODIFIERS=1` 后的 `gles2` 桌面 |
+| `phase2/p2_final_pixman_desktop.png` | 收尾时恢复的安全 `pixman` 桌面 |
+
+说明见 [`../README.md`](../README.md) §6。

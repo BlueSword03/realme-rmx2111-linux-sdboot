@@ -41,6 +41,17 @@ SRC_BOOT="${SRC_BOOT:-$HOST_ROOT/backup/critical/boot.img}"
 # bootimg 工具
 BOOTIMG="${BOOTIMG:-$HOST_ROOT/scripts/bootimg.py}"
 
+# ---------------------------------------------------------------- Linux cmdline
+# 这是 SD-Boot Linux 启动参数的**唯一权威定义**；scripts/build_linux_vt_boot.sh
+# 会优先读取本脚本写出的 build/linux_cmdline.txt，避免两份列表漂移。
+#
+# 开关含义（全部为 cmdline 隔离，原厂 Android 13 不带这些参数时行为零变化）：
+#   oplus_charger.std_psy=1   标准 power_supply ABI（uV/uA/uAh）       补丁 #6
+#   leds_mtk_disp.std_bl=1    标准 /sys/class/backlight/lcd-backlight  补丁 #7
+#   rmx_linux_dpms=1          真硬件息屏 + 触屏/背光唤醒恢复            补丁 #8
+#   rmx_drm_render=1          按需开启 DRIVER_RENDER（/dev/dri/renderD128） 补丁 #10
+LINUX_CMDLINE="${LINUX_CMDLINE:-bootopt=64S3,32N2,64N2 buildvariant=user oplus_charger.std_psy=1 leds_mtk_disp.std_bl=1 rmx_linux_dpms=1 rmx_drm_render=1}"
+
 # ---------------------------------------------------------------- 参数解析
 MODE="clean_ramdisk"
 CLEAN=0
@@ -151,8 +162,11 @@ say "重打包 boot.img"
 ok "原厂 kernel/dtb 已提取"
 
 python3 "$BOOTIMG" repack "$BUILD/boot_unpack/" "$BUILD/boot_sdboot.img" \
-    --ramdisk "$BUILD/ramdisk.cpio.gz" >/dev/null
+    --ramdisk "$BUILD/ramdisk.cpio.gz" \
+    --cmdline "$LINUX_CMDLINE" >/dev/null
 ok "boot_sdboot.img $(stat -c%s "$BUILD/boot_sdboot.img") bytes"
+printf '%s\n' "$LINUX_CMDLINE" > "$BUILD/linux_cmdline.txt"
+ok "cmdline: $LINUX_CMDLINE"
 
 # ---------------------------------------------------------------- 完整性校验
 say "完整性校验"

@@ -1,6 +1,7 @@
 # ---- 构建产物（可重新生成，不入库）----
 sdboot/out/
-sdboot/build/boot_sdboot.img
+sdboot/build/*
+!sdboot/build/.gitkeep
 sdboot/build/ramdisk.cpio.gz
 sdboot/build/ramdisk_root/
 sdboot/build/boot_unpack/

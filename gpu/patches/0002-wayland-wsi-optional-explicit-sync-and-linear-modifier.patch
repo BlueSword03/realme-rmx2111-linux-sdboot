@@ -1,0 +1,84 @@
+diff --git a/wsi/wayland/surface.cpp b/wsi/wayland/surface.cpp
+index e47d675..c6581a4 100644
+--- a/wsi/wayland/surface.cpp
++++ b/wsi/wayland/surface.cpp
+@@ -26,6 +26,8 @@
+  * @brief Implementation of a Wayland WSI Surface
+  */
+ 
++#include <drm_fourcc.h>
++
+ #include "surface.hpp"
+ #include "swapchain.hpp"
+ #include "surface_properties.hpp"
+@@ -72,6 +74,16 @@ zwp_linux_dmabuf_v1_modifier_impl(void *data, struct zwp_linux_dmabuf_v1 *dma_bu
+    format.fourcc = drm_format;
+    format.modifier = (static_cast<uint64_t>(modifier_hi) << 32) | modifier_low;
+ 
++   /* RMX2111 patch: wlroots advertises DRM_FORMAT_MOD_INVALID ("no explicit
++    * modifier") as the *only* modifier for every format.  malisx2's
++    * vkGetPhysicalDeviceImageFormatProperties2(DRM_FORMAT_MODIFIER_EXT)
++    * rejects INVALID but accepts LINEAR (0), so querying with INVALID yields
++    * an empty format list and vkcube dies at pick_surface_format.  INVALID and
++    * LINEAR are equivalent for a single-plane buffer here, so normalise it.
++    */
++   if (format.modifier == DRM_FORMAT_MOD_INVALID)
++      format.modifier = DRM_FORMAT_MOD_LINEAR;
++
+    if (!drm_supported_formats->is_out_of_memory)
+    {
+       drm_supported_formats->is_out_of_memory = !drm_supported_formats->formats->try_push_back(format);
+@@ -262,22 +274,30 @@ bool surface::init()
+       return false;
+    }
+ 
++   /* RMX2111 patch: zwp_linux_explicit_synchronization_v1 is OPTIONAL.
++    * phoc/wlroots 0.15 does not advertise it, and the WSI layer can present
++    * correctly without explicit acquire fences (the compositor then relies on
++    * the implicit dma-buf fence carried by the buffer itself).  Refusing to
++    * create a surface just because the protocol is missing is what made
++    * vkCreateWaylandSurfaceKHR fail with VK_ERROR_OUT_OF_HOST_MEMORY.
++    */
+    if (explicit_sync_interface.get() == nullptr)
+    {
+-      WSI_LOG_ERROR("Failed to obtain zwp_linux_explicit_synchronization_v1 interface.");
+-      return false;
++      WSI_LOG_INFO("zwp_linux_explicit_synchronization_v1 unavailable; "
++                   "falling back to implicit dma-buf fences.");
+    }
+-
+-   auto surface_sync_obj =
+-      zwp_linux_explicit_synchronization_v1_get_synchronization(explicit_sync_interface.get(), wayland_surface);
+-   if (surface_sync_obj == nullptr)
++   else
+    {
+-      WSI_LOG_ERROR("Failed to retrieve surface synchronization interface");
+-      return false;
++      auto surface_sync_obj =
++         zwp_linux_explicit_synchronization_v1_get_synchronization(explicit_sync_interface.get(), wayland_surface);
++      if (surface_sync_obj == nullptr)
++      {
++         WSI_LOG_ERROR("Failed to retrieve surface synchronization interface");
++         return false;
++      }
++      surface_sync_interface.reset(surface_sync_obj);
+    }
+ 
+-   surface_sync_interface.reset(surface_sync_obj);
+-
+    VkResult vk_res = VK_SUCCESS;
+    if (presentation_time_interface.get() != nullptr)
+    {
+diff --git a/wsi/wayland/swapchain.cpp b/wsi/wayland/swapchain.cpp
+index 0e0e8ed..cc0f8cb 100644
+--- a/wsi/wayland/swapchain.cpp
++++ b/wsi/wayland/swapchain.cpp
+@@ -416,7 +416,7 @@ void swapchain::present_image(const pending_present_request &pending_present)
+       WSI_LOG_ERROR("Failed to export present fence.");
+       set_error_state(VK_ERROR_SURFACE_LOST_KHR);
+    }
+-   else if (present_sync_fd->is_valid())
++   else if (present_sync_fd->is_valid() && m_wsi_surface->get_surface_sync_interface() != nullptr)
+    {
+       zwp_linux_surface_synchronization_v1_set_acquire_fence(m_wsi_surface->get_surface_sync_interface(),
+                                                              present_sync_fd->get());

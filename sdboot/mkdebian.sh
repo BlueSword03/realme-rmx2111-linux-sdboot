@@ -155,6 +155,11 @@ overlay() {
     if [[ -n "${DEFAULT_DISPLAY_MODE:-}" ]]; then
         printf '%s\n' "$DEFAULT_DISPLAY_MODE" > "$RFS/etc/display-mode"
     fi
+    # GPU Phase 2: 启动时渲染器配置。gles2 为 opt-in；缺省 pixman 保证任何
+    # 情况下桌面都能起来（start-phosh 里还有 gles2 失败自动回退 pixman）。
+    if [[ ! -f "$RFS/etc/rmx-gpu-renderer" ]]; then
+        printf '%s\n' "${DEFAULT_GPU_RENDERER:-pixman}" > "$RFS/etc/rmx-gpu-renderer"
+    fi
     # GPU Phase 1 运行时配置（opt-in，不改变当前 pixman 桌面）：
     #   zink-env.sh（Mesa Zink/malisx2 环境）、ICD/layer manifest 副本、
     #   udev 规则副本，供用户按需安装或手工 source。

@@ -79,3 +79,62 @@ RMX_MESA_PREFIX=/opt/mesa-zink . /usr/local/share/rmx-gpu/zink-env.sh
 | `RMX_EXPORT_DED` | 空 | 设为 `native` 时专用分配走驱动原生路径 |
 | `DISABLE_RMX_ZINK_LAYER` | — | 设 `1` 禁用本层（manifest 的 `disable_environment`）|
 | `RMX_MESA_PREFIX` | 空 | （由 `zink-env.sh` 读取）设为 `/opt/mesa-zink` 时改用隔离前缀 Mesa |
+
+---
+
+## Phase 2 新增能力（2026-12-13，与内核 `#13` 配套）
+
+内核 `#13`（补丁 `#10`，cmdline `rmx_drm_render=1`）出现
+`/dev/dri/renderD128` 之后，`libVkLayer_rmx_zink.so` 又补了四处**实测必需**的
+逻辑。它们全部默认安全：不改行为除非对应条件成立。
+
+### 1. `VK_EXT_physical_device_drm`（默认生效）
+
+Mesa zink 的 `choose_pdev()` → `zink_get_display_device()` 只接受
+`VkPhysicalDeviceDrmPropertiesEXT.renderMajor/renderMinor` 与 render node 的
+`dev_t` 相等的物理设备。`malisx2` 从不填这个结构，于是链上返回全 0，zink
+在任何平台上都直接报 **`MESA: error: ZINK: failed to choose pdev`**
+（这正是原来 `eglinfo -B` 只能拿到 `kms_swrast` 的原因）。
+
+层现在在 `vkGetPhysicalDeviceProperties2` 里，仅当驱动把该结构留成 0 时，
+用 `/dev/dri/{card,renderD}*` 的 `stat()` 结果补齐（实测输出
+`render=226/128 primary=226/0`），并补上扩展名
+`VK_EXT_physical_device_drm`。
+
+### 2. 补 `VK_EXT_queue_family_foreign` 扩展名
+
+Mesa 用 `have_EXT_queue_family_foreign` 决定 `pipe_screen::caps.dmabuf`
+是否有 `DRM_PRIME_CAP_IMPORT`；缺了它 `egl_dri2` 不导出
+`EGL_EXT_image_dma_buf_import`，wlroots 的 gles2 渲染器会在
+`render/gles2/renderer.c:744` 直接 `EGL_EXT_image_dma_buf_import not supported`。
+层把它加进补名列表（本机实测该扩展名确实缺失）。
+
+### 3. import 路径剥离 `VkExportMemoryAllocateInfo`（默认生效）
+
+Mesa/zink 在「导入一个还要再导出的 dma-buf」时会把
+`VkImportMemoryFdInfoKHR` 和 `VkExportMemoryAllocateInfo` 放进同一条 pNext 链。
+`malisx2` 对这种组合返回 `VK_ERROR_INVALID_EXTERNAL_HANDLE`(-1000072003)。
+层重建链时丢掉 export 节点、逐字段 `memcpy` 完整结构体（**注意**：早期实现
+只拷了 `VkBaseInStructure` 的 16 字节，导致 `VkImportMemoryFdInfoKHR` 的
+`handleType/fd` 被截断，表现为 import 仍然失败——已修正为 128 字节 cell）。
+
+配合 `vkGetMemoryFdKHR` 的 re-export 兜底（`dup()` 原始 fd）与
+`vkFreeMemory` 回收钩子，构成一条完整但**仍不完备**的 import/re-export 路径。
+
+### 4. `RMX_SPOOF_DRIVER_ID=turnip`（opt-in，不默认启用）
+
+zink 的 `zink_resource_from_handle()` 只允许白名单里的 VkDriverId 做
+`DRM_FORMAT_MOD_INVALID <-> LINEAR` 互换；`ARM_PROPRIETARY` 不在其中。
+设 `RMX_SPOOF_DRIVER_ID=turnip` 时层把
+`VkPhysicalDeviceDriverProperties.driverID` 报成
+`VK_DRIVER_ID_MESA_TURNIP(18)`（实测 `driverID=18`）。**仅为排查此问题保留**；
+日常请用 `phoc` 侧的 `WLR_DRM_NO_MODIFIERS=1`（见 `../README.md` §6.2），
+不要在服务里长期开启。
+
+### 已知剩余阻塞
+
+`malisx2` 在 import→re-export 路径上每取一次 fd 都会多留一个 fd，
+`vkFreeMemory` 只能关掉本层自己 `dup()` 的那一份，关不掉驱动内部的。
+`phoc` 跑完一次 `glmark2-es2-wayland` 后 fd 从 53 涨到 1020，
+接着 `vkcube-wayland` 必然 `Too many open files`。这是驱动侧问题，
+详见 `../README.md` §6.4。

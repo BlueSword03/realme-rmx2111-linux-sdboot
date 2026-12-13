@@ -2,12 +2,58 @@
 # Start Phosh (phoc + phosh + squeekboard) on RMX2111 with A76 big-core affinity,
 # animations disabled, D-Bus env propagation, and anti-blank/anti-lock settings.
 #
+# Renderer selection (Phase 2):
+#   /etc/rmx-gpu-renderer   contents: "pixman" (safe default) or "gles2"
+#
+#   gles2 = wlroots GLES2 renderer backed by Mesa zink on the Mali-G57 Vulkan
+#   driver.  It needs the kernel render node /dev/dri/renderD128 (kernel
+#   patch #10, enabled by the SD-Boot cmdline "rmx_drm_render=1") and it
+#   provides zwp_linux_dmabuf_v1 so Vulkan/GL clients can scan out zero-copy.
+#
+#   Safety: if gles2 fails to bring phoc/phosh up, or phoc dies within the
+#   first few seconds, this script AUTOMATICALLY falls back to pixman, rewrites
+#   /etc/rmx-gpu-renderer to "pixman" (so the next boot cannot loop) and keeps
+#   the failure log in /tmp/phoc-gles2-failure.log.  The desktop therefore
+#   never stays black.
+#
 # Usage:
-#   start-phosh          # Start Phosh desktop (default)
-#   start-phosh stop     # Stop Phosh / phoc / squeekboard
+#   start-phosh                 # Start using the configured renderer
+#   start-phosh stop            # Stop Phosh / phoc / squeekboard
+#   start-phosh status          # Show configured renderer + running state
+#   start-phosh pixman          # One-shot: start with pixman (no persistence)
+#   start-phosh gles2           # One-shot: start with gles2  (no persistence)
+#   start-phosh renderer pixman # Persist pixman as the boot-time renderer
+#   start-phosh renderer gles2  # Persist gles2  as the boot-time renderer
 set -u
 
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+RENDERER_CONF="/etc/rmx-gpu-renderer"
+ZINK_ENV="/usr/local/share/rmx-gpu/zink-env.sh"
+RENDER_FAIL_LOG="/tmp/phoc-gles2-failure.log"
+RENDER_DECISION_LOG="/tmp/rmx-gpu-renderer.log"
+
+log() { printf '[phosh] %s\n' "$*"; }
+
+read_renderer() {
+    r=""
+    [ -r "$RENDERER_CONF" ] && r=$(tr -d ' \t\r\n' < "$RENDERER_CONF" 2>/dev/null || true)
+    # one-shot override, used for live A/B testing without touching the config
+    [ -n "${RMX_GPU_RENDERER:-}" ] && r="$RMX_GPU_RENDERER"
+    case "$r" in
+        gles2) printf 'gles2\n' ;;
+        pixman) printf 'pixman\n' ;;
+        *) printf 'pixman\n' ;;   # missing / unknown -> always the safe value
+    esac
+}
+
+write_renderer() {
+    printf '%s\n' "$1" > "$RENDERER_CONF" 2>/dev/null || {
+        log "WARNING: cannot write $RENDERER_CONF (read-only rootfs?)"
+        return 1
+    }
+    log "renderer config $RENDERER_CONF = $1"
+}
 
 stop_phosh() {
     pkill -x phoc 2>/dev/null || true
@@ -31,6 +77,34 @@ if [ "${1:-}" = "stop" ] || [ "${1:-}" = "--stop" ]; then
     stop_phosh
     exit 0
 fi
+
+if [ "${1:-}" = "status" ]; then
+    echo "configured renderer : $(read_renderer)"
+    echo "config file         : $RENDERER_CONF"
+    [ -r "$RENDERER_CONF" ] && echo "config contents     : $(cat "$RENDERER_CONF" 2>/dev/null)"
+    echo "render nodes        : $(ls /dev/dri/ 2>/dev/null | tr '\n' ' ')"
+    echo "phoc pid            : $(pidof phoc 2>/dev/null || echo none)"
+    echo "phosh pid           : $(pidof phosh 2>/dev/null || echo none)"
+    if [ -r "$RENDER_DECISION_LOG" ]; then
+        echo "--- last renderer decisions ---"
+        tail -n 5 "$RENDER_DECISION_LOG"
+    fi
+    exit 0
+fi
+
+# start-phosh renderer <pixman|gles2>  — persist the boot-time choice
+if [ "${1:-}" = "renderer" ]; then
+    case "${2:-}" in
+        pixman|gles2) write_renderer "$2" && echo "[phosh] boot-time renderer is now $2" ;;
+        *) echo "usage: start-phosh renderer <pixman|gles2>" >&2; exit 2 ;;
+    esac
+    exit 0
+fi
+
+# start-phosh pixman|gles2 — one-shot override for this run only
+case "${1:-}" in
+    pixman|gles2) RMX_GPU_RENDERER="$1"; export RMX_GPU_RENDERER ;;
+esac
 
 if pidof kms-display >/dev/null 2>&1; then
     echo "[phosh] ERROR: kms-display is currently holding DRM Master on /dev/dri/card0!"
@@ -199,49 +273,145 @@ rm -f /run/seatd.sock
 /usr/sbin/seatd -g video >/tmp/seatd.log 2>&1 &
 sleep 0.3
 
-(
-    unset XDG_SESSION_ID
-    [ -w /sys/fs/cgroup/elogind/tasks ] && echo $$ > /sys/fs/cgroup/elogind/tasks 2>/dev/null || true
-    export XDG_SESSION_TYPE=wayland
-    export XDG_SEAT=seat0
-    export XDG_VTNR=1
-    export XDG_SESSION_CLASS=user
+# Pre-flight for the render node: gles2/GBM cannot work without it.
+have_render_node() {
+    [ -e /dev/dri/renderD128 ] && return 0
+    for d in /dev/dri/renderD*; do [ -e "$d" ] && return 0; done
+    return 1
+}
 
-    exec runuser -u rmx -- env \
-        WLR_RENDERER=pixman \
-        WLR_BACKENDS=drm,libinput \
-        WLR_NO_HARDWARE_CURSORS=1 \
-        WLR_LIBINPUT_NO_DEVICES=1 \
-        LIBSEAT_BACKEND=seatd \
-        XDG_RUNTIME_DIR="/run/user/$UID_RMX" \
-        XDG_VTNR=1 \
-        XDG_SEAT=seat0 \
-        HOME=/home/rmx \
-        GDK_BACKEND=wayland \
-        QT_QPA_PLATFORM=wayland \
-        GSK_RENDERER=cairo \
-        XDG_CURRENT_DESKTOP=Phosh:GNOME \
-        XDG_SESSION_TYPE=wayland \
-        dbus-run-session -- /usr/bin/phoc -C /home/rmx/.config/phosh/phoc.ini -E /home/rmx/.config/phosh/run-phosh.sh
-) >/tmp/phoc.log 2>&1 </dev/null &
+# launch_phoc <renderer>   — starts phoc+phosh in the background, returns immediately.
+launch_phoc() {
+    _renderer="$1"
+    (
+        unset XDG_SESSION_ID
+        [ -w /sys/fs/cgroup/elogind/tasks ] && echo $$ > /sys/fs/cgroup/elogind/tasks 2>/dev/null || true
+        export XDG_SESSION_TYPE=wayland
+        export XDG_SEAT=seat0
+        export XDG_VTNR=1
+        export XDG_SESSION_CLASS=user
 
-PHOC_PID=""
-PHOSH_PID=""
-i=0
-while [ "$i" -lt 30 ]; do
+        # zink env is sourced *as rmx* so paths and XDG_RUNTIME_DIR match the
+        # session; it is a no-op for pixman.
+        exec runuser -u rmx -- env \
+            WLR_RENDERER="$_renderer" \
+            WLR_BACKENDS=drm,libinput \
+            ${RMX_WLR_EXTRA_ENV:-} \
+            WLR_NO_HARDWARE_CURSORS=1 \
+            WLR_LIBINPUT_NO_DEVICES=1 \
+            LIBSEAT_BACKEND=seatd \
+            XDG_RUNTIME_DIR="/run/user/$UID_RMX" \
+            XDG_VTNR=1 \
+            XDG_SEAT=seat0 \
+            HOME=/home/rmx \
+            GDK_BACKEND=wayland \
+            QT_QPA_PLATFORM=wayland \
+            GSK_RENDERER=cairo \
+            XDG_CURRENT_DESKTOP=Phosh:GNOME \
+            XDG_SESSION_TYPE=wayland \
+            /bin/sh -c '
+                if [ "$WLR_RENDERER" = "gles2" ] && [ -r /usr/local/share/rmx-gpu/zink-env.sh ]; then
+                    . /usr/local/share/rmx-gpu/zink-env.sh
+                    # GBM/EGL must reach the Mali render node, not llvmpipe.
+                    export MESA_LOADER_DRIVER_OVERRIDE=zink
+                    export GALLIUM_DRIVER=zink
+                    # malisx2 only supports DRM_FORMAT_MOD_LINEAR and its
+                    # VK_EXT_image_drm_format_modifier rejects MOD_INVALID.
+                    # wlroots would otherwise hand INVALID out and zink
+                    # from_handle() gives up with a DRI3 modifiers error.
+                    # Asking wlroots not to negotiate modifiers makes every
+                    # buffer LINEAR end-to-end, which malisx2 accepts.
+                    export WLR_DRM_NO_MODIFIERS=1
+                fi
+                exec dbus-run-session -- /usr/bin/phoc -C /home/rmx/.config/phosh/phoc.ini -E /home/rmx/.config/phosh/run-phosh.sh
+            '
+    ) >/tmp/phoc.log 2>&1 </dev/null &
+}
+
+# wait_phoc_up <iterations> — 0 if both phoc and phosh are alive.
+wait_phoc_up() {
+    _n="$1"
+    _i=0
+    while [ "$_i" -lt "$_n" ]; do
+        if pidof phoc >/dev/null 2>&1 && pidof phosh >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 0.5
+        _i=$((_i + 1))
+    done
+    return 1
+}
+
+pin_big_cores() {
     PHOC_PID=$(pidof phoc 2>/dev/null || true)
     PHOSH_PID=$(pidof phosh 2>/dev/null || true)
-    [ -n "$PHOC_PID" ] && [ -n "$PHOSH_PID" ] && break
-    sleep 0.5
-    i=$((i + 1))
-done
+    for p in $PHOC_PID $PHOSH_PID; do
+        taskset -ap c0 "$p" >/dev/null 2>&1 || taskset -p c0 "$p" >/dev/null 2>&1 || true
+    done
+}
+
+show_state() {
+    echo "[phosh] started (renderer=$1, phoc=${PHOC_PID:-none}, phosh=${PHOSH_PID:-none})"
+    ps -ef | grep -E 'phoc|phosh|squeekboard|seatd' | grep -v grep
+    tail -n 15 /tmp/phoc.log /tmp/phosh.log /tmp/squeekboard.log 2>&1
+}
+
+RENDERER=$(read_renderer)
+
+# ---------------------------------------------------------------------------
+# gles2 attempt with automatic pixman fallback.
+# ---------------------------------------------------------------------------
+if [ "$RENDERER" = "gles2" ]; then
+    if ! have_render_node; then
+        log "gles2 requested but no /dev/dri/renderD* (kernel lacks rmx_drm_render=1?)"
+        log "falling back to pixman"
+        printf 'no renderD128 (kernel rmx_drm_render missing)\n' > "$RENDER_FAIL_LOG"
+        write_renderer pixman || true
+        RENDERER=pixman
+    fi
+fi
+
+if [ "$RENDERER" = "gles2" ]; then
+    log "starting phoc with WLR_RENDERER=gles2 (zink/Mesa on Mali-G57)"
+    rm -f "$RENDER_FAIL_LOG"
+    launch_phoc gles2
+
+    if wait_phoc_up 40; then
+        sleep 2.5   # catch early crashes (GBM/EGL/eGLMakeCurrent failures)
+        if pidof phoc >/dev/null 2>&1 && pidof phosh >/dev/null 2>&1; then
+            log "gles2 desktop is UP — keeping it"
+            printf 'gles2 OK — %s\n' "$(date -Is 2>/dev/null || date)" >> "$RENDER_DECISION_LOG"
+            pin_big_cores
+            show_state gles2
+            exit 0
+        fi
+        log "phoc exited right after gles2 startup — captured log, falling back"
+    else
+        log "gles2 did not bring phoc+phosh up in time — captured log, falling back"
+    fi
+
+    cp -f /tmp/phoc.log "$RENDER_FAIL_LOG" 2>/dev/null || true
+    echo "--- seatd ---" >> "$RENDER_FAIL_LOG" 2>/dev/null || true
+    cat /tmp/seatd.log >> "$RENDER_FAIL_LOG" 2>/dev/null || true
+    log "failure log saved to $RENDER_FAIL_LOG"
+    log "AUTOMATIC FALLBACK -> pixman (desktop stays usable)"
+    printf 'gles2 FAILED -> pixman %s\n' "$(date -Is 2>/dev/null || date)" >> "$RENDER_DECISION_LOG"
+    write_renderer pixman || true
+    stop_phosh
+    sleep 1
+    RENDERER=pixman
+fi
+
+log "starting phoc with WLR_RENDERER=pixman (safe renderer)"
+launch_phoc pixman
+
+if ! wait_phoc_up 30; then
+    log "ERROR: pixman phoc failed to start either — see /tmp/phoc.log"
+    PHOC_PID=""; PHOSH_PID=""
+    show_state pixman
+    exit 1
+fi
 
 sleep 1
-for p in $PHOC_PID $PHOSH_PID; do
-    taskset -ap c0 "$p" >/dev/null 2>&1 || taskset -p c0 "$p" >/dev/null 2>&1 || true
-done
-
-echo "[phosh] started (phoc=${PHOC_PID:-none}, phosh=${PHOSH_PID:-none})"
-for p in $PHOC_PID $PHOSH_PID; do taskset -p "$p" 2>&1 || true; done
-ps -ef | grep -E 'phoc|phosh|squeekboard|seatd' | grep -v grep
-tail -n 15 /tmp/phoc.log /tmp/phosh.log /tmp/squeekboard.log 2>&1
+pin_big_cores
+show_state pixman

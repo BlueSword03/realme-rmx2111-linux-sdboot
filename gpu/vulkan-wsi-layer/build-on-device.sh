@@ -40,6 +40,26 @@ grep -m1 'VK_HEADER_VERSION ' "$HDR/vulkan/vulkan_core.h"
 
 BUILD=$(mktemp -d)
 trap 'rm -rf "$BUILD"' EXIT
+# Phase 2 patches (kept in this repo, applied on top of the pinned upstream
+# commit 56e7a91f04f4e922a7869119b256770a07524518):
+#   0001  allocator: /dev/dma_heap -> MTK /dev/ion
+#   0002  wayland surface: zwp_linux_explicit_synchronization_v1 is optional,
+#         and DRM_FORMAT_MOD_INVALID is normalised to LINEAR so malisx2 can
+#         actually enumerate surface formats.
+PATCH_DIR="$(cd "$(dirname "$0")/../patches" && pwd)"
+for p in 0001-wsialloc-use-mtk-ion-dma-buf-heaps.patch \
+         0002-wayland-wsi-optional-explicit-sync-and-linear-modifier.patch; do
+  if [ -f "$PATCH_DIR/$p" ]; then
+    if git -C "$SRC" apply --check "$PATCH_DIR/$p" 2>/dev/null; then
+      git -C "$SRC" apply "$PATCH_DIR/$p" && echo ">> applied $p"
+    else
+      git -C "$SRC" apply --reverse --check "$PATCH_DIR/$p" 2>/dev/null \
+        && echo ">> $p already applied" \
+        || { echo ">> ERROR: cannot apply $p" >&2; exit 1; }
+    fi
+  fi
+done
+
 cmake -S "$SRC" -B "$BUILD" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_INSTALL_PREFIX="$PREFIX" \
