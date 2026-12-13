@@ -142,12 +142,17 @@ overlay() {
     done
     [[ -f "$GFX/wmt-init" ]] && install -m 0755 "$GFX/wmt-init" "$RFS/sbin/wmt-init"
 
-    # Debian 专属 /init、firstboot 与 XFCE 桌面启停脚本
+    # Debian 专属 /init、firstboot、/sbin 守护进程与 XFCE/Phosh 启停脚本。
+    # 直接遍历 debian_src/sbin/，新增守护脚本无需再改本脚本（历史上曾因手工
+    # 维护名单漏掉 rmx-localed / rmx-sensor-proxy / rmx-session-restart* 等）。
     install -m 0755 "$DSRC/init" "$RFS/init"
-    install -m 0755 "$DSRC/sbin/debian-firstboot" "$RFS/sbin/debian-firstboot"
-    for f in start-xfce stop-xfce display-mode start-xorg start-wayland start-phosh rmx-locale-env rmx-session-restart rmx-session-restart-root rmx-localed fix-touch-abs rmx-brightness-daemon rmx-lowbatt-guard rmx-session-daemon rmx-bt-bridge rmx-rfkill-daemon rmx-jack-daemon rmx-haptics-bridge rmx-sensor-proxy rmx-torch reboot poweroff; do
-        [[ -f "$DSRC/sbin/$f" ]] && install -m 0755 "$DSRC/sbin/$f" "$RFS/sbin/$f"
+    for src in "$DSRC"/sbin/*; do
+        [[ -f "$src" ]] || continue
+        install -m 0755 "$src" "$RFS/sbin/$(basename "$src")"
     done
+    # 清理历史遗留的字节码缓存（旧版镜像里 /sbin/__pycache__ 会被误拷进去）
+    rm -rf "$RFS/sbin/__pycache__" "$RFS/usr/local/share/rmx-gpu/__pycache__"
+    ok "debian_src/sbin: $(find "$DSRC/sbin" -maxdepth 1 -type f | wc -l) 个脚本已同步"
     if [[ -x "$RFS/sbin/start-phosh" ]]; then
         mkdir -p "$RFS/usr/local/sbin"
         ln -sf /sbin/start-phosh "$RFS/usr/local/sbin/start-phosh"
@@ -220,16 +225,15 @@ overlay() {
         install -m 0644 "$DSRC/usr/share/alsa/ucm2/conf.d/mt6853-mt6359/mt6853-mt6359.conf" "$RFS/usr/share/alsa/ucm2/conf.d/mt6853-mt6359/mt6853-mt6359.conf"
         install -m 0644 "$DSRC/usr/share/alsa/ucm2/conf.d/mt6853-mt6359/HiFi.conf" "$RFS/usr/share/alsa/ucm2/conf.d/mt6853-mt6359/HiFi.conf"
     fi
-    if [[ -f "$DSRC/usr/share/applications/rmx-torch.desktop" ]]; then
+    # .desktop 覆盖：
+    #   * rmx-torch.desktop —— 手电筒入口；
+    #   * org.sigxcpu.MobileSettings.desktop —— 覆盖上游 desktop 使应用网格
+    #     显示中文名（Debian 包未带 zh_CN 翻译）。
+    if [[ -d "$DSRC/usr/share/applications" ]]; then
         mkdir -p "$RFS/usr/share/applications"
-        install -m 0644 "$DSRC/usr/share/applications/rmx-torch.desktop" "$RFS/usr/share/applications/rmx-torch.desktop"
-    fi
-    # Override the upstream desktop file so the app-grid label is Chinese
-    # (the Debian package ships no zh_CN translations for it).
-    if [[ -f "$DSRC/usr/share/applications/org.sigxcpu.MobileSettings.desktop" ]]; then
-        mkdir -p "$RFS/usr/share/applications"
-        install -m 0644 "$DSRC/usr/share/applications/org.sigxcpu.MobileSettings.desktop" \
-            "$RFS/usr/share/applications/org.sigxcpu.MobileSettings.desktop"
+        for f in "$DSRC"/usr/share/applications/*.desktop; do
+            [[ -f "$f" ]] && install -m 0644 "$f" "$RFS/usr/share/applications/$(basename "$f")"
+        done
     fi
     [[ -f "$REPO/gfx/x11-kms-bridge.c" ]] && install -m 0644 "$REPO/gfx/x11-kms-bridge.c" "$RFS/opt/kms/x11-kms-bridge.c"
 
@@ -255,14 +259,23 @@ overlay() {
     #   * phosh-mobile-settings 完全没有中文 .mo。
     # 这里安装合并后的完整 phosh.mo（zh_Hans_CN 供 phosh 使用）与
     # phosh-mobile-settings.mo（zh_CN），两处 .po 源随仓库保存以便复核。
-    for pair in \
-        "usr/share/locale/zh_Hans_CN/LC_MESSAGES/phosh.mo" \
-        "usr/share/locale/zh_CN/LC_MESSAGES/phosh-mobile-settings.mo"; do
-        if [[ -f "$DSRC/$pair" ]]; then
-            mkdir -p "$RFS/$(dirname "$pair")"
-            install -m 0644 "$DSRC/$pair" "$RFS/$pair"
-        fi
-    done
+    # 遍历 debian_src/usr/share/locale/ 下全部 .mo（.po 源不入镜像）。
+    if [[ -d "$DSRC/usr/share/locale" ]]; then
+        while IFS= read -r -d '' mo; do
+            local rel="${mo#"$DSRC"/}"
+            mkdir -p "$RFS/$(dirname "$rel")"
+            install -m 0644 "$mo" "$RFS/$rel"
+        done < <(find "$DSRC/usr/share/locale" -type f -name '*.mo' -print0)
+        ok "locale .mo: $(find "$DSRC/usr/share/locale" -type f -name '*.mo' | wc -l) 个已同步"
+    fi
+
+    # dbus-1/system-services 下全部激活文件（如 org.freedesktop.locale1.service）。
+    if [[ -d "$DSRC/usr/share/dbus-1/system-services" ]]; then
+        mkdir -p "$RFS/usr/share/dbus-1/system-services"
+        for f in "$DSRC"/usr/share/dbus-1/system-services/*.service; do
+            [[ -f "$f" ]] && install -m 0644 "$f" "$RFS/usr/share/dbus-1/system-services/$(basename "$f")"
+        done
+    fi
 
     # 预置 DNS，确保首次开机后立刻可解析
     printf "nameserver 223.5.5.5\nnameserver 119.29.29.29\nnameserver 8.8.8.8\n" > "$RFS/etc/resolv.conf"
@@ -281,6 +294,21 @@ overlay() {
     fi
 
     ok "静态图形栈、wmt-init、16 个固件与 Debian /init 注入完成"
+
+    # 自检：debian_src/ 下的全部文件（.po 源除外）必须都已进入 rootfs，
+    # 任何一个缺失都直接失败，避免再产出“看着完成、实际缺文件”的镜像。
+    local missing=() rel
+    while IFS= read -r rel; do
+        case "$rel" in
+            *.po|*/__pycache__/*) continue ;;
+        esac
+        [[ -e "$RFS/$rel" ]] || missing+=("$rel")
+    done < <(cd "$DSRC" && find . -type f | sed 's#^\./##' | sort)
+    if [[ ${#missing[@]} -gt 0 ]]; then
+        printf '  %s✗%s debian_src 未同步到 rootfs: %s\n' "$c_red" "$c_off" "${missing[*]}" >&2
+        die "overlay 自检失败（${#missing[@]} 个文件缺失）"
+    fi
+    ok "overlay 自检通过：debian_src 全部文件已在 rootfs 中"
 }
 
 image() {

@@ -12,7 +12,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-VERSION="${1:-v1.2}"
+VERSION="${1:-v1.3}"
 BUILD_DIR="$SCRIPT_DIR/build"
 PKG_NAME="rmx2111-boot-switch-${VERSION}"
 STAGE_DIR="$BUILD_DIR/${PKG_NAME}"

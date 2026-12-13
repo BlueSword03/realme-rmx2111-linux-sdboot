@@ -4,6 +4,21 @@
 
 ---
 
+## v1.3 变更（2026-12-13）
+
+- **Linux 内核镜像同步为 `#13`（cmdline 含 `rmx_drm_render=1`）**：`boot_linux.img` 现由内核 `#13`（`Linux version 4.14.186 ... #13 SMP PREEMPT`，构建时间 2026-12-13 15:43）的 `boot_sdboot_vt.img` 32 MiB 零填充而成，SHA256 `83657f7461681f01a4de9f0eb4e1dda5055f12373d1c95e3646cbbaeeba8329e`。
+  - 内核侧补丁 #10：`drm/mediatek` 按 cmdline 开关 `rmx_drm_render=1` 按需打开 `DRIVER_RENDER`（日志 `DRIVER_RENDER enabled via rmx_drm_render=1`），从而出现 `/dev/dri/renderD128`，使 phoc gles2（zink + Mali-G57 / malisx2）可用；不带该参数时行为与旧内核一致。
+  - cmdline 仍为唯一权威常量（`sdboot/build.sh` 的 `LINUX_CMDLINE`）：`bootopt=64S3,32N2,64N2 buildvariant=user oplus_charger.std_psy=1 leds_mtk_disp.std_bl=1 rmx_linux_dpms=1 rmx_drm_render=1`。
+- **同步非阻塞 `init.c`（`caa73d6`，拔线冷启修复）**：ramdisk 中的 PID 1 `init` 由已提交的 `sdboot/init.c` 重新编译得到（与 `sdboot/build/init` 逐字节一致），修复「不插 USB 数据线冷启时卡在 `USB serial fd=N, logging enabled` 之后」。
+  - 根因：内核 `u_serial.c:gs_write_room()` 在主机从未对 `/dev/ttyACM0` 做 `SET_CONFIGURATION`（`port_usb == NULL`）时返回 0，而旧 init 以阻塞方式向 `/dev/ttyGS0` 写日志，`n_tty_write()` 永久睡眠导致 PID 1 卡死。
+  - 修复：串口 fd 一律 `O_NONBLOCK`，写前 `poll(POLLOUT, 0)`，写不进去就丢弃；`logmsg()` 的 stdout 与串口两路都走非阻塞路径；串口交互 shell 改为后台 waiter（跨 fork 用 `MAP_SHARED` 记录接管状态）；`/dev/ttyGS0` 等待由 4s 缩短为 2s 且不出现也不阻断启动。实机拔线冷启已验收通过。
+- **根文件系统（SD 上 `alpine.ext4` / 本仓库 `sdboot/out/debian.ext4`）同步最新 `debian_src/`**：`sdboot/mkdebian.sh --overlay` 改为遍历 `debian_src/sbin/`、`usr/share/locale/**/*.mo`、`usr/share/applications/*.desktop`、`usr/share/dbus-1/system-services/*.service`，新增 `rmx-localed` / `rmx-locale-env` / `rmx-session-restart*` / `rmx-sensor-proxy` / `70-rmx-gpu.rules` / `org.freedesktop.locale1.*` / `50-rmx-locale.rules` / `90-rmx-session` / `zink-env.sh` / `phosh.mo` 等不再依赖手工名单。
+- **Android 侧未改动**：仍为 v1.2 的 Material Design 3 APK（`com.google.android.material:material:1.12.0`，`9.5 MiB` / `9,938,765` B，versionName `2.0-md3`，包名 `dev.rmx2111.bootswitch`），签名证书与旧版一致，可 `adb install -r` 覆盖。
+- **Linux 侧 `switch-to-android-gui.py`** 保持 v1.2 的 GTK3 文字重影修复版（`0c69817`），本次未改动，重新打包进 v1.3。
+- 打包脚本 `package-release.sh` 默认版本号由 `v1.2` 更新为 `v1.3`（仍支持 `bash package-release.sh <version>` 覆盖）。产物：`build/rmx2111-boot-switch-v1.3.tar.gz` + `.sha256`。
+
+---
+
 ## v1.2 变更（2026-12-13）
 
 - **Android App 升级为 Material Design 3**：改用官方 `com.google.android.material:material:1.12.0` 与 Gradle 构建（AGP 9.3.0 / Gradle 9.5 / JDK 25 / compileSdk 37），跟随系统深浅色、Android 12+ 壁纸动态取色（Material You），状态胶囊 / 卡片 / 胶囊按钮 / MaterialAlertDialog 全部使用 MD3 颜色角色。APK 体积由 25 KB 增至约 9.5 MiB（自带 AndroidX/Material 资源）。
