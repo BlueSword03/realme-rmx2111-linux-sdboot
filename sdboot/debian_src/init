@@ -94,6 +94,7 @@ fi
 
 # ---- 5. Core system daemons (fix-touch-abs, udev, dbus, seatd, sshd) ----
 [ -x /sbin/fix-touch-abs ] && /sbin/fix-touch-abs >/tmp/fix-touch-abs.log 2>&1 || true
+[ -x /sbin/rmx-cpuinfo-bind ] && /sbin/rmx-cpuinfo-bind >/tmp/rmx-cpuinfo-bind.log 2>&1 || true
 # Standalone udevd populates /run/udev/data/* so libinput (Xorg & Wayland) discovers touch/input devices.
 if [ -x /lib/systemd/systemd-udevd ] && ! has_proc systemd-udevd; then
     /lib/systemd/systemd-udevd --daemon >/tmp/udevd.log 2>&1 || true

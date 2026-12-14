@@ -318,6 +318,7 @@ stop_phosh
 sleep 0.5
 
 [ -x /sbin/fix-touch-abs ] && /sbin/fix-touch-abs || true
+[ -x /sbin/rmx-cpuinfo-bind ] && /sbin/rmx-cpuinfo-bind || true
 pidof systemd-udevd >/dev/null 2>&1 || {
     [ -x /lib/systemd/systemd-udevd ] && /lib/systemd/systemd-udevd --daemon >/tmp/udevd.log 2>&1 || true
     udevadm trigger --type=subsystems --action=add 2>/dev/null || true

@@ -1,0 +1,30 @@
+#!/bin/sh
+# Synthesize a /proc/cpuinfo bind-mount overlay on RMX2111 (Linux 4.14 arm64).
+#
+# On 4.14 arm64, /proc/cpuinfo omits "model name" per core (printing only
+# "Hardware : MT6853V/ZA" at the end), so libgtop / GNOME Settings -> About ->
+# Processor renders blank/Unknown.  This helper reads the live kernel
+# /proc/cpuinfo, preserves every original line verbatim, inserts a "model name"
+# line after each "processor : N" header, and bind-mounts /run/rmx-cpuinfo over
+# /proc/cpuinfo.  Idempotent and reversible (umount /proc/cpuinfo).
+set -eu
+
+MODEL_NAME="${RMX_CPU_MODEL_NAME:-MediaTek Dimensity 720 (MT6853)}"
+OUT="/run/rmx-cpuinfo"
+
+if grep -q '^model name[[:space:]]*:' /proc/cpuinfo 2>/dev/null; then
+    exit 0
+fi
+
+awk -v model="$MODEL_NAME" '
+{
+    print
+    if ($0 ~ /^processor[[:space:]]*:/) {
+        print "model name\t: " model
+    }
+}
+' /proc/cpuinfo > "${OUT}.tmp"
+
+chmod 0444 "${OUT}.tmp"
+mv -f "${OUT}.tmp" "$OUT"
+mount --bind "$OUT" /proc/cpuinfo
