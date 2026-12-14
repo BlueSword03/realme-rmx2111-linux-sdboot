@@ -32,6 +32,9 @@ RENDERER_CONF="/etc/rmx-gpu-renderer"
 ZINK_ENV="/usr/local/share/rmx-gpu/zink-env.sh"
 RENDER_FAIL_LOG="/tmp/phoc-gles2-failure.log"
 RENDER_DECISION_LOG="/tmp/rmx-gpu-renderer.log"
+# Bounded persistent logs so a reboot never erases why /etc/rmx-gpu-renderer changed.
+PERSIST_EVENT_LOG="/var/log/rmx-gpu-renderer.log"
+PERSIST_CRASH_LOG="/var/log/rmx-gpu-last-crash.log"
 # Runtime (not just startup) crash guard for the gles2 renderer.
 CRASH_LOG="/tmp/phoc-gles2-crash.log"
 GUARD_PIDFILE="/run/rmx-phoc-guard.pid"
@@ -40,6 +43,27 @@ GUARD_STATE="/run/rmx-phoc-guard.state"
 GUARD_STOP_FLAG="/run/rmx-phoc-guard.stop"
 
 log() { printf '[phosh] %s\n' "$*"; }
+
+record_event() {
+    _ts=$(date -Is 2>/dev/null || date)
+    _line="${_ts} [pid=$$] $*"
+    printf '%s\n' "$_line" >> "$RENDER_DECISION_LOG" 2>/dev/null || true
+    mkdir -p /var/log 2>/dev/null || true
+    if printf '%s\n' "$_line" >> "$PERSIST_EVENT_LOG" 2>/dev/null; then
+        _n=$(wc -l < "$PERSIST_EVENT_LOG" 2>/dev/null || echo 0)
+        if [ "$_n" -gt 200 ] 2>/dev/null; then
+            tail -n 150 "$PERSIST_EVENT_LOG" > "${PERSIST_EVENT_LOG}.tmp" 2>/dev/null && \
+                mv -f "${PERSIST_EVENT_LOG}.tmp" "$PERSIST_EVENT_LOG" 2>/dev/null || true
+        fi
+    fi
+}
+
+persist_crash_log() {
+    _src="$1"
+    [ -r "$_src" ] || return 0
+    mkdir -p /var/log 2>/dev/null || true
+    tail -n 250 "$_src" > "$PERSIST_CRASH_LOG" 2>/dev/null || true
+}
 
 # Effective session locale (AccountsService Language= wins over
 # /etc/default/locale).  Exported here so phoc/phosh and every child start
@@ -199,9 +223,10 @@ run_guard() {
         dmesg 2>/dev/null | tail -n 60
     } > "$CRASH_LOG" 2>&1 || true
     cp -f "$CRASH_LOG" "$RENDER_FAIL_LOG" 2>/dev/null || true
-    log "crash log saved to $CRASH_LOG"
+    persist_crash_log "$CRASH_LOG"
+    log "crash log saved to $CRASH_LOG (persisted: $PERSIST_CRASH_LOG)"
 
-    printf 'gles2 CRASHED at runtime -> pixman %s\n' "$(date -Is 2>/dev/null || date)" >> "$RENDER_DECISION_LOG"
+    record_event "runtime_crash: gles2 (phoc=$_target) -> pixman"
     write_renderer pixman || true
 
     rm -f "$GUARD_PIDFILE" 2>/dev/null || true
@@ -241,8 +266,12 @@ if [ "${1:-}" = "status" ]; then
     echo "phoc pid            : $(pidof phoc 2>/dev/null || echo none)"
     echo "phosh pid           : $(pidof phosh 2>/dev/null || echo none)"
     if [ -r "$RENDER_DECISION_LOG" ]; then
-        echo "--- last renderer decisions ---"
+        echo "--- last renderer decisions (this boot) ---"
         tail -n 5 "$RENDER_DECISION_LOG"
+    fi
+    if [ -r "$PERSIST_EVENT_LOG" ]; then
+        echo "--- persistent renderer history ($PERSIST_EVENT_LOG) ---"
+        tail -n 5 "$PERSIST_EVENT_LOG"
     fi
     exit 0
 fi
@@ -250,7 +279,12 @@ fi
 # start-phosh renderer <pixman|gles2>  — persist the boot-time choice
 if [ "${1:-}" = "renderer" ]; then
     case "${2:-}" in
-        pixman|gles2) write_renderer "$2" && echo "[phosh] boot-time renderer is now $2" ;;
+        pixman|gles2)
+            write_renderer "$2" && {
+                record_event "manual_selection: renderer=$2"
+                echo "[phosh] boot-time renderer is now $2"
+            }
+            ;;
         *) echo "usage: start-phosh renderer <pixman|gles2>" >&2; exit 2 ;;
     esac
     exit 0
@@ -568,6 +602,8 @@ if [ "$RENDERER" = "gles2" ]; then
         log "gles2 requested but no /dev/dri/renderD* (kernel lacks rmx_drm_render=1?)"
         log "falling back to pixman"
         printf 'no renderD128 (kernel rmx_drm_render missing)\n' > "$RENDER_FAIL_LOG"
+        persist_crash_log "$RENDER_FAIL_LOG"
+        record_event "preflight_failed: no renderD128 -> pixman"
         write_renderer pixman || true
         RENDERER=pixman
     fi
@@ -582,8 +618,8 @@ if [ "$RENDERER" = "gles2" ]; then
         sleep 2.5   # catch early crashes (GBM/EGL/eGLMakeCurrent failures)
         if pidof phoc >/dev/null 2>&1 && pidof phosh >/dev/null 2>&1; then
             log "gles2 desktop is UP — keeping it"
-            printf 'gles2 OK — %s\n' "$(date -Is 2>/dev/null || date)" >> "$RENDER_DECISION_LOG"
             pin_big_cores
+            record_event "gles2_ok: phoc=${PHOC_PID:-unknown} phosh=${PHOSH_PID:-unknown}"
             # Arm the *runtime* watchdog: from now on an abnormal phoc exit at
             # any point (not just the first few seconds) is caught, logged to
             # /tmp/phoc-gles2-crash.log, and replaced by a pixman desktop.
@@ -600,9 +636,10 @@ if [ "$RENDERER" = "gles2" ]; then
     cp -f /tmp/phoc.log "$RENDER_FAIL_LOG" 2>/dev/null || true
     echo "--- seatd ---" >> "$RENDER_FAIL_LOG" 2>/dev/null || true
     cat /tmp/seatd.log >> "$RENDER_FAIL_LOG" 2>/dev/null || true
-    log "failure log saved to $RENDER_FAIL_LOG"
+    persist_crash_log "$RENDER_FAIL_LOG"
+    log "failure log saved to $RENDER_FAIL_LOG (persisted: $PERSIST_CRASH_LOG)"
     log "AUTOMATIC FALLBACK -> pixman (desktop stays usable)"
-    printf 'gles2 FAILED -> pixman %s\n' "$(date -Is 2>/dev/null || date)" >> "$RENDER_DECISION_LOG"
+    record_event "startup_failed: gles2 -> pixman"
     write_renderer pixman || true
     stop_phosh
     sleep 1
