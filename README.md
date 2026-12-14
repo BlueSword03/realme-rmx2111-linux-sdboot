@@ -8,19 +8,19 @@ realme V5（RMX2111 / MT6853 / 天玑 720）的 **SD 卡无损双系统 Linux** 
 
 ---
 
-## 当前状态总览（`debian` 分支 · 2026-12-13）
+## 当前状态总览（`debian` 分支 · 2026-12-14）
 
 | 能力 | 状态 | 说明 |
 |---|---|---|
 | **内核与启动链** | ✅ | 自编内核构建 **`#13`**（`4.14.186-by-sanba-coolapk@sanba`，`CONFIG_VT=y` + `KVM` + `DRIVER_RENDER` + cmdline 隔离）；源码含 **10 项 SD-Boot 补丁**（`#1–#5` @ `8dcf558cb`、`#6–#9` @ `8dddbad10`、`#10` @ `d9c2c9222`）+ KVM 线独立补丁（`8156faa45`，不计入 10 项），均已入内核仓库版本控制，详见 [kernel-patches/README.md](kernel-patches/README.md)。ramdisk `init.c` 已改为非阻塞串口（`caa73d6`），**实机支持完全拔线冷启直达桌面** |
-| **Android 13 ↔ Debian 12 双系统切换** | ✅ | 双端一键切换工具链（[boot-switch/README.md](boot-switch/README.md)），32 MiB 全量 SHA256 校验，Linux 侧已升级至内核 `#13` + 非阻塞 `init.c`（`boot_linux.img` = `83657f74…`，Android 侧当前为 `#12` / v1.2）；**v1.2**：Android App 升级 Material Design 3（Gradle 构建，APK ~9.5 MiB）、Linux GTK3 界面文字重影修复 |
-| **Debian 12 (`bookworm`, `arm64`) + Phosh 0.24** | ✅ | 4090 MiB FAT32 兼容 ext4 rootfs（可用 ~1.2 GiB）、`phoc` 0.24 (`WLR_RENDERER=gles2`) 绑 A76 大核、XWayland、`squeekboard`、GNOME Settings 43.6、完整中英双向切换与简体中文化（`rmx-localed` + `AccountsService`，`073dbf2`） |
+| **Android 13 ↔ Debian 12 双系统切换** | ✅ | 双端一键切换工具链（[boot-switch/README.md](boot-switch/README.md)），32 MiB 全量 SHA256 校验；**v1.3**（`4d3e029`，`rmx2111-boot-switch-v1.3.tar.gz`）已封装内核 `#13` + 非阻塞 `init.c`（`boot_linux.img` = `83657f74…`）、Android Material Design 3 APK（~9.5 MiB）与修复文字重影后的 Linux GTK3 脚本 |
+| **Debian 12 (`bookworm`, `arm64`) + Phosh 0.24** | ✅ | 4090 MiB FAT32 兼容 ext4 rootfs（`sdboot/out/debian.ext4` 已重打包对齐，含全部最新 overlay）、`phoc` 0.24 (`WLR_RENDERER=gles2`) 绑 A76 大核、XWayland、`squeekboard`、GNOME Settings 43.6、完整中英双向切换与简体中文化（`rmx-localed` + `AccountsService`，`073dbf2`） |
 | **显示、背光、DPMS 与多点触控** | ✅ | 原生 DRM/KMS 1080×2400 @60Hz、标准 `/sys/class/backlight/lcd-backlight` + 自动亮度、电源键真硬件 DSI 息屏/亮屏与长按关机菜单、Novatek 触屏全正常 |
 | **无线网络（Wi-Fi + 蓝牙 5.2 + USB RNDIS）** | ✅ | 2.4G/5G 80MHz Wi-Fi（NetworkManager，5 GHz 80 MHz 链路协商速率 390 Mbps，非 iperf 吞吐）、蓝牙 5.2（`/dev/stpbt` ↔ `/dev/vhci` + BlueZ + A2DP + `rmx-rfkill-daemon`）、USB RNDIS/串口共存 |
 | **音频（扬声器 / 麦克风 / 3.5mm 耳机 / 蓝牙）** | ✅ | ALSA UCM2（`mt6853-mt6359`）+ PipeWire/WirePlumber + `rmx-jack-daemon` 3/4 段耳机自动热切换 + `mpv` 热切换播放 |
 | **传感器、震动与手电筒** | ✅ | `rmx-sensor-proxy` 桥接 `/dev/hf_manager`（四方向自动旋转 + 环境光自动亮度 + 倾斜补偿指南针 + 距离传感器）、`feedbackd` 线性马达震动、MT6360 后置手电筒 |
 | **电源与电池** | ✅ | `oplus_charger.std_psy=1` 标准 Linux ABI + `upower` + `rmx-lowbatt-guard` 低电安全关机（深度休眠 S3 暂搁置） |
-| **GPU 3D 硬件加速 (Mali-G57)** | ✅ | **Phase 2 完成**（2026-12-13，内核 `#13`）：补丁 `#10`（`d9c2c9222`）用 cmdline `rmx_drm_render=1` 按需开启 `DRIVER_RENDER`，`/dev/dri/renderD128` 已出现且 `rmx` 可读写；`phoc` 以 `WLR_RENDERER=gles2` 点亮并暴露 **`zwp_linux_dmabuf_v1`**(v4)。**fd 泄漏已修**（`gpu/zink_sync_shim/`，`phoc` fd 稳定、`vkcube` 连跑不报错）。**打开「设置」必崩已修**：根因是 `phoc` 缩略图渲染目标写死 `DRM_FORMAT_MOD_INVALID`，补丁 `gpu/patches/0003-phoc-linear-modifier-thumbnail.patch` 改用 LINEAR（真实 Phosh 下连开关 5 次 `phoc` 同一 PID，Graphics 显示 `zink Vulkan 1.3(Mali-G57 ...)`，截图 `gpu/test/phase2/p2_phosh_gles2_settings.png`）。**默认桌面已切为 `gles2`**，`start-phosh` 带启动回退 + **运行期**崩溃自动回退 `pixman` 守护（实测 SIGABRT 后 5 s 亮屏恢复）。详见 [gpu/README.md](gpu/README.md) §6 |
+| **GPU 3D 硬件加速 (Mali-G57)** | ✅ | **Phase 2 完成 & Phase 3 应用实测完成**（内核 `#13`）：`rmx_drm_render=1` 开启 `/dev/dri/renderD128`，`phoc` 以 `WLR_RENDERER=gles2` 作为默认桌面（含 `gpu/zink_sync_shim/` fd 泄漏修复、`0003` 缩略图 LINEAR 补丁与运行期自动回退 `pixman` 守护）；Phase 3 实测 **Firefox ESR `153.9.0esr` WebGL 1.0 @ 53.0 FPS**（硬件 Mali-G57 via Zink）、**`mpv` 日常推荐 `--vo=wlshm`**（1080p 32.5–36.2 FPS，Zink `gpu+opengl` 降 CPU 70% 但帧率偏低）、中文输入法方案已评估。详见 [gpu/README.md](gpu/README.md) 与 [gpu/PHASE3_REPORT.md](gpu/PHASE3_REPORT.md) |
 
 ---
 
@@ -35,7 +35,7 @@ linux_port-sdboot/
 │   ├── prepare-images.sh       生成统一 32 MiB boot_android.img / boot_linux.img + SHA256SUMS
 │   ├── deploy-android.sh       ADB 部署 Android 侧 BootSwitch APK 与镜像
 │   └── deploy-linux.sh         SSH / 离线包部署 Linux 侧切换工具与桌面图标
-├── kernel-patches/             4.14.186 内核源码 9 项补丁记录（#1–#5 / #6–#9 提交号与核对方法，另附 KVM 线 mmio.c 说明）
+├── kernel-patches/             4.14.186 内核源码 10 项补丁记录（#1–#5 / #6–#9 / #10 提交号与核对方法，另附 KVM 线 mmio.c 说明）
 │   └── README.md
 ├── sdboot/                     SD 卡启动链与 rootfs 构建
 │   ├── build.sh                构建 boot_sdboot*.img
@@ -53,13 +53,16 @@ linux_port-sdboot/
 │   ├── wmt-init.c              MT6853 CONSYS/WMT 初始化与 patch 守护进程
 │   ├── rndis-host.sh           宿主机 USB RNDIS 网卡配置脚本
 │   └── build/, out/            构建产物（不入库）
-├── gpu/                        GPU Phase 1/2：rmx_zink_layer + ION 版 vulkan-wsi-layer + 补丁与 phase2 截图
-│   ├── README.md               拉取 / 编译 / 安装 / 实机验收数据与阻塞点
+├── gpu/                        GPU Phase 1/2/3：rmx_zink_layer + ION 版 vulkan-wsi-layer + 补丁、phoc 构建与实测报告
+│   ├── README.md               拉取 / 编译 / 安装 / Phase 1–3 实机验收数据
+│   ├── PHASE3_REPORT.md        Phase 3 应用生态实测报告（Firefox WebGL / mpv / 中文输入法）
 │   ├── mesa/                   Mesa 22.3.6 → 25.0.7 升级记录 + 隔离前缀构建脚本
+│   ├── zink_sync_shim/         4.14 dma-buf fd 泄漏修复 LD_PRELOAD shim
+│   ├── phoc/                   phoc 0.24 缩略图 LINEAR 补丁构建脚本
 │   ├── install.sh              一键安装（udev + 层 + ICD + zink-env）
 │   ├── rmx_zink_layer/         兼容层源码、manifest、exports.map、build.sh
 │   ├── vulkan-wsi-layer/       MTK ION 版构建脚本与上游拉取说明
-│   ├── patches/                wsialloc → /dev/ion 补丁
+│   ├── patches/                wsialloc → /dev/ion 与 phoc 补丁
 │   ├── config/                 udev 规则、malisx2 ICD manifest
 │   └── test/                   ION / Vulkan 零拷贝 / 3D 上屏测试与截图
 ├── gfx/                        静态图形栈（Alpine 面板 / X11 桥接 / 16 个 WMT 固件 / 字体）
@@ -130,7 +133,8 @@ sudo /usr/local/sbin/boot-switch to-android
 
 ## 延伸阅读
 
-- [HARDWARE_MATRIX.md](HARDWARE_MATRIX.md) — 完整硬件功能矩阵与下一阶段 GPU 3D 加速路线图
+- [HARDWARE_MATRIX.md](HARDWARE_MATRIX.md) — 完整硬件功能矩阵与下一阶段规划
+- [gpu/PHASE3_REPORT.md](gpu/PHASE3_REPORT.md) — GPU Phase 3 应用生态实测报告（Firefox WebGL / mpv / 中文输入法）
 - [boot-switch/README.md](boot-switch/README.md) — Android 13 ↔ Debian 12 双系统切换设计与安全校验说明
-- [kernel-patches/README.md](kernel-patches/README.md) — 4.14.186 内核源码 9 项补丁清单
+- [kernel-patches/README.md](kernel-patches/README.md) — 4.14.186 内核源码 10 项补丁清单
 - [../docs/调研/RMX2111_SD-Boot决策记录.md](../docs/调研/RMX2111_SD-Boot决策记录.md) — 早期硬件实测基线与踩坑决策记录

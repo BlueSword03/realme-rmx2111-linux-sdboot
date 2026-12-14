@@ -34,6 +34,8 @@
 | **Phase 2：`phoc` fd 稳定性** | ✅ **已修** | Mesa 25.0.7 在 `EXPORT_SYNC_FILE` 失败分支漏 `close(fd)`；shim 模拟成功路径后 `50→55`（glmark2）/`57`（vkcube）且**不随帧数增长**，详见 §6.4/§6.8 |
 | **Zink 3D 上屏（`wl_shm` 路径）** | ✅ | `GL_RENDERER=zink Vulkan 1.3(Mali-G57)`，1080×2400 实测 **21–26 FPS**（回读受限）|
 | `dmesg` GPU/ION 异常 | ✅ 干净 | `import ion handle failed`=0、`GPU fault`=0、`panic`=0、`Oops`=0 |
+| **Phase 3：Firefox ESR WebGL** | ✅ | `firefox-esr 153.9.0esr` 原生 Wayland 实测 **WebGL 1.0 53.0 FPS**（硬件 Mali，详见 [`PHASE3_REPORT.md`](PHASE3_REPORT.md)） |
+| **Phase 3：`mpv` GPU / 中文输入法** | 🟡 | `mpv --vo=gpu`（Zink）降 CPU 70% 但 1080p 仅 8–9 FPS，实用仍推 `wlshm`；`squeekboard` 无中文布局（详见 [`PHASE3_REPORT.md`](PHASE3_REPORT.md)） |
 | 桌面可用性 | ✅ | 全程 `phoc` 未重启，`grim` 截图正常 |
 
 > **Phase 2 收尾（2026-12-13）**：内核 `#13` 已提供 `/dev/dri/renderD128`，
@@ -60,6 +62,7 @@
 ```text
 gpu/
 ├── README.md                      本文件（拉取 / 编译 / 安装 / 验收 / 阻塞点）
+├── PHASE3_REPORT.md               Phase 3 应用生态实测报告（Firefox WebGL / mpv / 中文输入法）
 ├── install.sh                     一键安装（udev + 层 + ICD + zink-env + fd-shim）
 ├── mesa/
 │   ├── README.md                  **Mesa 22.3.6 → 25.0.7 升级记录与实测对比**

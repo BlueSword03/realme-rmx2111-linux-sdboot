@@ -131,12 +131,14 @@
 - **运行期崩溃自动回退**：`start-phosh` 在 `gles2` 桌面点亮后常驻 `__guard`，任何时刻 `phoc` 异常退出都会保存 `/tmp/phoc-gles2-crash.log` 并自动切回 `pixman` 亮屏（实测 SIGABRT 后 5 s）；
 - **默认桌面：`gles2`**（已修好且带运行期守护）；`pixman` 仍可一键回退（`start-phosh pixman`）。
 
-**Phase 3（应用生态验证）**
-- 验证浏览器 WebGL、`mpv --gpu-context=wayland` 硬件缩放与原生 Vulkan 应用。
+**Phase 3（应用生态验证）：🟡 已完成实测（2026-12-13，详见 [gpu/PHASE3_REPORT.md](gpu/PHASE3_REPORT.md)）**
+- **浏览器 WebGL（Firefox ESR `153.9.0esr`）**：✅ 原生 Wayland（`MOZ_ENABLE_WAYLAND=1` + `zink-env.sh`）实测 **WebGL 1.0 达 53.0 FPS**，识别硬件 Mali GPU（反指纹归类 `Mali-G51, or similar`，非 `llvmpipe`）；
+- **`mpv` 视频播放**：🟡 `--vo=gpu --gpu-context=wayland --gpu-api=opengl` 可走 Zink/Mali-G57 且 CPU 降约 70%、fd 零泄漏，但 1080p 帧率仅 8–9 FPS 且截屏黑帧，`--gpu-api=vulkan` 暂不可用，日常播放仍建议 `--vo=wlshm`（32–36 FPS）；
+- **触屏中文输入法**：🟡 `squeekboard` 原生无中文布局，`fcitx5` 依赖 476 MiB 偏重，`ibus` 与 Debian 12 `squeekboard` 候选框协同仍不完善（外接键盘可走 `fcitx5`，纯触屏待后续评估 `phosh-osk-stub`/`maliit-keyboard`）。
 
 > 已淘汰路线：闭源 `libmali`（全志 A523 版证伪）与 `libhybris`（Bionic + 48 个 Android 库）均降为兜底/放弃，主路线锁定「开源 `malisx2`（Vulkan 1.3）+ Mesa Zink（GLES 3.2/GL over Vulkan）」。
 
 ### 其他可选进阶项
-- **深度休眠（Phase 3 `mem` / S3）**：测试整机挂起与 Wi-Fi/BT/触控唤醒恢复，显著提升息屏待机续航。
-- **桌面日常体验**：中文输入法（`fcitx5` / `squeekboard` 中文布局）、浏览器（Firefox/Epiphany）与常用开发工具链。
-- **摄像头（远期 / 低优先级）**：若未来走通 `libhybris` 基础设施，可再评估借助轻量 Android HAL3 容器 + `v4l2loopback` 桥接多摄。
+- **深度休眠（`mem` / S3）**：测试整机挂起与 Wi-Fi/BT/触控唤醒恢复，显著提升息屏待机续航。
+- **开机速度优化**：精简 `debian_src/init` 与 `start-phosh` 的重复 `usermod`/`chown`/串行 `sleep`，将拔线冷启耗时从 ~34 s 进一步压低。
+- **纯触屏中文输入法 & 摄像头（远期 / 低优先级）**：评估 `phosh-osk-stub`/`maliit-keyboard`；摄像头若未来走通 `libhybris` 基础设施，再评估 Android HAL3 容器 + `v4l2loopback` 桥接。
