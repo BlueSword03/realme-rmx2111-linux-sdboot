@@ -50,7 +50,7 @@
 ### 1. 生成 32 MiB 镜像与编译 Android APK（宿主机）
 
 ```bash
-cd /home/bluesword/Projects/Realme_V5/linux_port-sdboot/boot-switch
+cd boot-switch
 bash prepare-images.sh          # 生成 build/images/{boot_android.img,boot_linux.img,SHA256SUMS}
 bash android/build-apk.sh       # Gradle 构建并签名 build/BootSwitch-rmx2111.apk
 bash deploy-linux.sh --bundle   # 生成 build/linux-boot-switch-bundle.tar.gz

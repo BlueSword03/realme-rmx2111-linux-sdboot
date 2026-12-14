@@ -12,9 +12,9 @@ realme V5（RMX2111 / MT6853 / 天玑 720）的 **SD 卡无损双系统 Linux** 
 
 | 能力 | 状态 | 说明 |
 |---|---|---|
-| **内核与启动链** | ✅ | 自编内核构建 **`#13`**（`4.14.186-by-sanba-coolapk@sanba`，`CONFIG_VT=y` + `KVM` + `DRIVER_RENDER` + cmdline 隔离）；源码含 **10 项 SD-Boot 补丁**（`#1–#5` @ `8dcf558cb`、`#6–#9` @ `8dddbad10`、`#10` @ `d9c2c9222`）+ KVM 线独立补丁（`8156faa45`，不计入 10 项），均已入内核仓库版本控制，详见 [kernel-patches/README.md](kernel-patches/README.md)。ramdisk `init.c` 已改为非阻塞串口（`caa73d6`），**实机支持完全拔线冷启直达桌面** |
+| **内核与启动链** | ✅ | 自编内核构建 **`#13`**（`4.14.186-by-sanba-coolapk@sanba`，`CONFIG_VT=y` + `KVM` + `DRIVER_RENDER` + cmdline 隔离）；源码含 **10 项 SD-Boot 补丁**（`#1–#5` @ `8dcf558cb`、`#6–#9` @ `8dddbad10`、`#10` @ `d9c2c9222`）+ KVM 线独立补丁（`8156faa45`，不计入 10 项），均已入内核仓库版本控制，详见 [kernel/README.md](kernel/README.md)。ramdisk `init.c` 已改为非阻塞串口（`caa73d6`），**实机支持完全拔线冷启直达桌面** |
 | **Android 13 ↔ Debian 12 双系统切换** | ✅ | 双端一键切换工具链（[boot-switch/README.md](boot-switch/README.md)），32 MiB 全量 SHA256 校验；**v1.3**（`4d3e029`，`rmx2111-boot-switch-v1.3.tar.gz`）已封装内核 `#13` + 非阻塞 `init.c`（`boot_linux.img` = `83657f74…`）、Android Material Design 3 APK（~9.5 MiB）与修复文字重影后的 Linux GTK3 脚本 |
-| **Debian 12 (`bookworm`, `arm64`) + Phosh 0.24** | ✅ | 4090 MiB FAT32 兼容 ext4 rootfs（`sdboot/out/debian.ext4` 已重打包对齐，含全部最新 overlay）、`phoc` 0.24 (`WLR_RENDERER=gles2`) 绑 A76 大核、XWayland、`squeekboard`、GNOME Settings 43.6、完整中英双向切换与简体中文化（`rmx-localed` + `AccountsService`，`073dbf2`） |
+| **Debian 12 (`bookworm`, `arm64`) + Phosh 0.24** | ✅ | 4090 MiB FAT32 兼容 ext4 rootfs（`sdboot/out/debian.ext4` 已重打包对齐，含全部最新 overlay）、`phoc` 0.24 (`WLR_RENDERER=gles2`) 绑 A76 大核、XWayland、`squeekboard`、GNOME Settings 43.6（关于设备完整显示处理器 `MediaTek Dimensity 720 (MT6853) × 8` 与显卡 `Mali-G57`）、完整中英双向切换与简体中文化（`rmx-localed` + `AccountsService`） |
 | **显示、背光、DPMS 与多点触控** | ✅ | 原生 DRM/KMS 1080×2400 @60Hz、标准 `/sys/class/backlight/lcd-backlight` + 自动亮度、电源键真硬件 DSI 息屏/亮屏与长按关机菜单、Novatek 触屏全正常 |
 | **无线网络（Wi-Fi + 蓝牙 5.2 + USB RNDIS）** | ✅ | 2.4G/5G 80MHz Wi-Fi（NetworkManager，5 GHz 80 MHz 链路协商速率 390 Mbps，非 iperf 吞吐）、蓝牙 5.2（`/dev/stpbt` ↔ `/dev/vhci` + BlueZ + A2DP + `rmx-rfkill-daemon`）、USB RNDIS/串口共存 |
 | **音频（扬声器 / 麦克风 / 3.5mm 耳机 / 蓝牙）** | ✅ | ALSA UCM2（`mt6853-mt6359`）+ PipeWire/WirePlumber + `rmx-jack-daemon` 3/4 段耳机自动热切换 + `mpv` 热切换播放 |
@@ -35,21 +35,26 @@ linux_port-sdboot/
 │   ├── prepare-images.sh       生成统一 32 MiB boot_android.img / boot_linux.img + SHA256SUMS
 │   ├── deploy-android.sh       ADB 部署 Android 侧 BootSwitch APK 与镜像
 │   └── deploy-linux.sh         SSH / 离线包部署 Linux 侧切换工具与桌面图标
-├── kernel-patches/             4.14.186 内核源码 10 项补丁记录（#1–#5 / #6–#9 / #10 提交号与核对方法，另附 KVM 线 mmio.c 说明）
-│   └── README.md
+├── kernel/                     4.14.186 内核 10 项补丁文档、构建脚本与工具链封装
+│   ├── README.md               补丁 #1–#10 提交号与核对方法（另附 KVM 线 mmio.c 说明）
+│   ├── build-kernel.sh         Clang 20 交叉编译内核脚本
+│   └── toolchain/              aarch64-linux-android-gcc 兼容封装
 ├── sdboot/                     SD 卡启动链与 rootfs 构建
 │   ├── build.sh                构建 boot_sdboot*.img
+│   ├── flash.sh                boot 分区刷入与校验回滚脚本
 │   ├── mkdebian.sh             Debian 12 (bookworm arm64) 4090 MiB rootfs 镜像构建脚本
 │   ├── mkalpine.sh             早期 Alpine 3.20 (musl) rootfs 构建脚本（保留兼容）
 │   ├── debian_src/             Debian 12 运行时 overlay：
 │   │   ├── init                PID 1 初始化脚本（网络/蓝牙/触控/震动/传感器/桌面）
-│   │   ├── sbin/               start-phosh、rmx-brightness-daemon、rmx-session-daemon、
-│   │   │                       rmx-bt-bridge、rmx-rfkill-daemon、rmx-jack-daemon、
-│   │   │                       rmx-haptics-bridge、rmx-sensor-proxy、rmx-torch、
-│   │   │                       rmx-lowbatt-guard、fix-touch-abs、display-mode 等
+│   │   ├── sbin/               start-phosh、rmx-cpuinfo-bind、rmx-brightness-daemon、
+│   │   │                       rmx-session-daemon、rmx-localed、rmx-bt-bridge、
+│   │   │                       rmx-rfkill-daemon、rmx-jack-daemon、rmx-haptics-bridge、
+│   │   │                       rmx-sensor-proxy、rmx-torch、rmx-lowbatt-guard、fix-touch-abs 等
 │   │   ├── etc/                udev / polkit / elogind / NetworkManager / dbus / bluetooth 配置
-│   │   └── usr/share/          ALSA UCM2 (mt6853-mt6359) 与桌面入口 (.desktop)
-│   ├── init.c                  ramdisk 自建 init（USB 串口 + SD 卡扫描 + loop + switch_root）
+│   │   └── usr/share/          ALSA UCM2 (mt6853-mt6359)、简体中文化 (.mo/.po) 与桌面入口
+│   ├── tools/                  rootfs overlay 重打包、基线固化与辅助脚本
+│   ├── bench/                  CPU 亲和性与性能基准测试脚本
+│   ├── init.c                  ramdisk 自建 init（非阻塞 USB 串口 + SD 扫描 + loop + switch_root）
 │   ├── wmt-init.c              MT6853 CONSYS/WMT 初始化与 patch 守护进程
 │   ├── rndis-host.sh           宿主机 USB RNDIS 网卡配置脚本
 │   └── build/, out/            构建产物（不入库）
@@ -134,7 +139,7 @@ sudo /usr/local/sbin/boot-switch to-android
 ## 延伸阅读
 
 - [HARDWARE_MATRIX.md](HARDWARE_MATRIX.md) — 完整硬件功能矩阵与下一阶段规划
+- [gpu/README.md](gpu/README.md) — Mali-G57 GPU 3D 硬件加速（Phase 1 / Phase 2）完整部署与验收记录
 - [gpu/PHASE3_REPORT.md](gpu/PHASE3_REPORT.md) — GPU Phase 3 应用生态实测报告（Firefox WebGL / mpv / 中文输入法）
 - [boot-switch/README.md](boot-switch/README.md) — Android 13 ↔ Debian 12 双系统切换设计与安全校验说明
-- [kernel-patches/README.md](kernel-patches/README.md) — 4.14.186 内核源码 10 项补丁清单
-- [../docs/调研/RMX2111_SD-Boot决策记录.md](../docs/调研/RMX2111_SD-Boot决策记录.md) — 早期硬件实测基线与踩坑决策记录
+- [kernel/README.md](kernel/README.md) — 4.14.186 内核源码 10 项补丁清单与交叉编译说明

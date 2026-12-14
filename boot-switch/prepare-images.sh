@@ -11,7 +11,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-HOST_ROOT="${HOST_ROOT:-/home/bluesword/Projects/Realme_V5}"
+HOST_ROOT="${HOST_ROOT:-$(cd "$REPO_ROOT/.." && pwd)}"
 
 SRC_ANDROID="${SRC_ANDROID:-$HOST_ROOT/backup/critical/boot.img}"
 SRC_LINUX="${SRC_LINUX:-$REPO_ROOT/sdboot/build/boot_sdboot_vt.img}"

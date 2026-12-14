@@ -25,15 +25,15 @@ set -euo pipefail
 # REPO 指向本仓库根（linux_port-sdboot/）；
 # HOST_ROOT 指向母工作区（Realme_V5/），原厂备份与 bootimg 工具仍在那里。
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-HOST_ROOT="${HOST_ROOT:-/home/bluesword/Projects/Realme_V5}"
+HOST_ROOT="${HOST_ROOT:-$(cd "$REPO/.." && pwd)}"
 SDDIR="$REPO/sdboot"
 BUILD="$SDDIR/build"
 SRC_INIT="$SDDIR/init.c"
 
-# 工具链（来自本机 LOS 源码树，已验证可用）
-CLANG="/home/bluesword/android/lineage/prebuilts/clang/host/linux-x86/clang-r547379/bin/clang"
-SYSROOT="/home/bluesword/android/lineage/prebuilts/build-tools/sysroots/aarch64-unknown-linux-musl"
-RT="/home/bluesword/android/lineage/prebuilts/clang/host/linux-x86/clang-r547379/lib/clang/20/lib/linux/aarch64-unknown-linux-musl/lib/linux/libclang_rt.builtins-aarch64.a"
+# 工具链（可通过环境变量覆盖）
+CLANG="${CLANG:-$HOME/android/lineage/prebuilts/clang/host/linux-x86/clang-r547379/bin/clang}"
+SYSROOT="${SYSROOT:-$HOME/android/lineage/prebuilts/build-tools/sysroots/aarch64-unknown-linux-musl}"
+RT="${RT:-$HOME/android/lineage/prebuilts/clang/host/linux-x86/clang-r547379/lib/clang/20/lib/linux/aarch64-unknown-linux-musl/lib/linux/libclang_rt.builtins-aarch64.a}"
 
 # 原厂镜像（kernel/dtb 的来源）
 SRC_BOOT="${SRC_BOOT:-$HOST_ROOT/backup/critical/boot.img}"

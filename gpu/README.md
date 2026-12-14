@@ -472,7 +472,7 @@ ERROR(.../wsi/wayland/surface.cpp:261):
 补丁 `#10`（commit `d9c2c9222`）用 cmdline 开关 `rmx_drm_render=1` 按需把
 `DRIVER_RENDER` 加进 `mtk_drm_driver.driver_features`；不带该参数时
 `driver_features` 与原厂 / `#12` 逐位一致（详见
-[`../kernel-patches/README.md`](../kernel-patches/README.md) 第 10 节）。
+[`../kernel/README.md`](../kernel/README.md) 第 10 节）。
 
 ```text
 $ uname -a

@@ -7,7 +7,7 @@
 固件均为 MTK 厂商二进制/配置，**不入库**（见 `.gitignore`）。可从设备 Android 分区或本地 `backup/logical/vendor.img` 提取：
 
 ```bash
-VIMG=/home/bluesword/Projects/Realme_V5/backup/logical/vendor.img
+VIMG=/path/to/vendor.img
 for f in \
   WMT_SOC.cfg \
   soc2_0_patch_mcu_3c_1_hdr.bin soc2_0_patch_mcu_3d_1_hdr.bin \

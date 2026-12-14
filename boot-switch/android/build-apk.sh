@@ -8,7 +8,7 @@
 #
 # 依赖：
 #   - JDK >= 11（默认沿用 $JAVA_HOME / PATH 中的 java）
-#   - Android SDK（默认 /home/bluesword/Android/Sdk，可用 ANDROID_SDK 覆盖）
+#   - Android SDK（默认 $HOME/Android/Sdk，可用 ANDROID_SDK 覆盖）
 #   - 网络（首次构建需要拉取 Material / AndroidX 依赖；之后走 Gradle 本地缓存）
 #
 # 可选环境变量：
@@ -33,7 +33,7 @@ STORE_PASS="${BS_STORE_PASS:-android}"
 KEY_ALIAS="${BS_KEY_ALIAS:-bootswitch}"
 KEY_PASS="${BS_KEY_PASS:-android}"
 
-ANDROID_SDK="${ANDROID_SDK:-/home/bluesword/Android/Sdk}"
+ANDROID_SDK="${ANDROID_SDK:-$HOME/Android/Sdk}"
 export ANDROID_HOME="$ANDROID_SDK"
 export ANDROID_SDK_ROOT="$ANDROID_SDK"
 

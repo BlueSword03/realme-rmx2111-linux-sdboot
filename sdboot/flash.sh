@@ -13,7 +13,7 @@
 set -uo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-HOST_ROOT="${HOST_ROOT:-/home/bluesword/Projects/Realme_V5}"
+HOST_ROOT="${HOST_ROOT:-$(cd "$REPO/.." && pwd)}"
 BUILD="$REPO/sdboot/build"
 BOOT_IMG="$BUILD/boot_sdboot.img"
 STOCK_IMG="${SRC_BOOT:-$HOST_ROOT/backup/critical/boot.img}"

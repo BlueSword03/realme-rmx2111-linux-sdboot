@@ -1,4 +1,0 @@
-#!/bin/sh
-# 绕过 prebuilts 里的 python 包装脚本，直接调用真实 GCC。
-# 原脚本 #!/usr/bin/python 在只有 python3 的主机上无法执行。
-exec "/home/bluesword/android/lineage/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/bin/real-aarch64-linux-android-gcc" "$@"

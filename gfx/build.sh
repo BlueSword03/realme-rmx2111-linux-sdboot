@@ -14,9 +14,9 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 GFX="$REPO/gfx"
 DIST="$GFX/dist"
 
-CLANG="${CLANG:-/home/bluesword/android/lineage/prebuilts/clang/host/linux-x86/clang-r547379/bin/clang}"
-SYSROOT="${SYSROOT:-/home/bluesword/android/lineage/prebuilts/build-tools/sysroots/aarch64-unknown-linux-musl}"
-RT="${RT:-/home/bluesword/android/lineage/prebuilts/clang/host/linux-x86/clang-r547379/lib/clang/20/lib/linux/aarch64-unknown-linux-musl/lib/linux/libclang_rt.builtins-aarch64.a}"
+CLANG="${CLANG:-$HOME/android/lineage/prebuilts/clang/host/linux-x86/clang-r547379/bin/clang}"
+SYSROOT="${SYSROOT:-$HOME/android/lineage/prebuilts/build-tools/sysroots/aarch64-unknown-linux-musl}"
+RT="${RT:-$HOME/android/lineage/prebuilts/clang/host/linux-x86/clang-r547379/lib/clang/20/lib/linux/aarch64-unknown-linux-musl/lib/linux/libclang_rt.builtins-aarch64.a}"
 
 c_red=$'\033[31m'; c_grn=$'\033[32m'; c_blu=$'\033[34m'; c_bold=$'\033[1m'; c_off=$'\033[0m'
 die() { printf '  %sx%s %s\n' "$c_red" "$c_off" "$*" >&2; exit 1; }

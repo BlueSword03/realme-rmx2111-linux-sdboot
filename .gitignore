@@ -48,9 +48,7 @@ gfx/firmware/*.cfg
 gfx/firmware/WIFI_RAM_CODE_*
 
 # ---- 内核编译产物（体积大，不入库）----
-build/kernel-out/
-build/kernel-build.log
-build/include-paths.txt
+build/
 
 # ---- 串口传输用的 base64 分块 ----
 _xfer/
