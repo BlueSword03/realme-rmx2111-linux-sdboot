@@ -1,0 +1,13 @@
+#!/bin/sh
+# Run a V4L2 M2M client (ffmpeg / mpv / gstreamer) with the RMX2111 MTK ION
+# V4L2 bridge preloaded.
+#
+# Examples:
+#   rmx-vcodec-run ffmpeg -c:v h264_v4l2m2m -i in.mp4 -f null -
+#   rmx-vcodec-run ffmpeg -c:v hevc_v4l2m2m -i in_hevc.mp4 -f null -
+#   rmx-vcodec-run mpv --vo=wlshm --vd=hevc_v4l2m2m in_hevc.mp4
+SHIM="/usr/local/lib/librmx_v4l2_ion.so"
+if [ -r "$SHIM" ]; then
+    export LD_PRELOAD="${SHIM}${LD_PRELOAD:+:$LD_PRELOAD}"
+fi
+exec "$@"

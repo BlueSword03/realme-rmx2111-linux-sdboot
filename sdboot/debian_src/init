@@ -150,6 +150,11 @@ if [ -x /sbin/rmx-sensor-proxy ] && [ -c /dev/hf_manager ]; then
     echo "[debian-init] rmx-sensor-proxy started"
 fi
 
+if [ -x /sbin/rmx-vpud ] && [ -c /dev/vcu ]; then
+    /sbin/rmx-vpud start >/tmp/rmx-vpud-boot.log 2>&1 &
+    echo "[debian-init] rmx-vpud launched in background"
+fi
+
 if [ -c /dev/flashlight ]; then
     chgrp video /dev/flashlight 2>/dev/null || true
     chmod 0660 /dev/flashlight 2>/dev/null || true

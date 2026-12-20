@@ -1,0 +1,62 @@
+#!/bin/sh
+# Manage the isolated MT6853 Bionic vpud VCU daemon (/opt/rmx-vcu).
+# Usage: rmx-vpud <start|stop|restart|status>
+set -u
+
+VCU_ROOT="/opt/rmx-vcu"
+VPUD_BIN="$VCU_ROOT/vendor/bin/vpud"
+LINKER_BIN="$VCU_ROOT/system/bin/linker"
+PROPS_SO="$VCU_ROOT/lib/librmx_vpud_props.so"
+LOG_FILE="/tmp/vpud.log"
+
+start_vpud() {
+    if [ ! -x "$VPUD_BIN" ] || [ ! -x "$LINKER_BIN" ]; then
+        echo "[rmx-vpud] not installed ($VPUD_BIN missing); skipping"
+        return 0
+    fi
+    if pidof vpud >/dev/null 2>&1; then
+        echo "[rmx-vpud] already running (pid=$(pidof vpud))"
+        return 0
+    fi
+    mkdir -p /system/bin
+    ln -sf "$LINKER_BIN" /system/bin/linker
+    if [ -r "$PROPS_SO" ]; then
+        setsid env LD_LIBRARY_PATH="$VCU_ROOT/lib" LD_PRELOAD="$PROPS_SO" \
+            "$VPUD_BIN" -f </dev/null >"$LOG_FILE" 2>&1 &
+    else
+        setsid env LD_LIBRARY_PATH="$VCU_ROOT/lib" \
+            "$VPUD_BIN" -f </dev/null >"$LOG_FILE" 2>&1 &
+    fi
+    sleep 1
+    _pid=$(pidof vpud 2>/dev/null || true)
+    if [ -n "$_pid" ]; then
+        echo "[rmx-vpud] started (pid=$_pid)"
+        return 0
+    fi
+    echo "[rmx-vpud] failed to start; see $LOG_FILE" >&2
+    return 1
+}
+
+stop_vpud() {
+    pkill -x vpud 2>/dev/null || true
+    sleep 0.3
+}
+
+status_vpud() {
+    _pid=$(pidof vpud 2>/dev/null || true)
+    echo "vpud_pid   : ${_pid:-stopped}"
+    echo "vcu_root   : $VCU_ROOT ($([ -x "$VPUD_BIN" ] && echo installed || echo missing))"
+    echo "props_shim : $PROPS_SO ($([ -r "$PROPS_SO" ] && echo present || echo missing))"
+    echo "v4l2_shim  : /usr/local/lib/librmx_v4l2_ion.so ($([ -r /usr/local/lib/librmx_v4l2_ion.so ] && echo present || echo missing))"
+    if [ -n "$_pid" ]; then
+        ls -l "/proc/$_pid/fd" 2>/dev/null | grep '/dev/vcu' || true
+    fi
+}
+
+case "${1:-status}" in
+    start)   start_vpud ;;
+    stop)    stop_vpud ;;
+    restart) stop_vpud; start_vpud ;;
+    status)  status_vpud ;;
+    *)       echo "usage: rmx-vpud <start|stop|restart|status>" >&2; exit 2 ;;
+esac

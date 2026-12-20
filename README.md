@@ -20,7 +20,9 @@ realme V5（RMX2111 / MT6853 / 天玑 720）的 **SD 卡无损双系统 Linux** 
 | **音频（扬声器 / 麦克风 / 3.5mm 耳机 / 蓝牙）** | ✅ | ALSA UCM2（`mt6853-mt6359`）+ PipeWire/WirePlumber + `rmx-jack-daemon` 3/4 段耳机自动热切换 + `mpv` 热切换播放 |
 | **传感器、震动与手电筒** | ✅ | `rmx-sensor-proxy` 桥接 `/dev/hf_manager`（四方向自动旋转 + 环境光自动亮度 + 倾斜补偿指南针 + 距离传感器）、`feedbackd` 线性马达震动、MT6360 后置手电筒 |
 | **电源与电池** | ✅ | `oplus_charger.std_psy=1` 标准 Linux ABI + `upower` + `rmx-lowbatt-guard` 低电安全关机（深度休眠 S3 暂搁置） |
-| **GPU 3D 硬件加速 (Mali-G57)** | ✅ | **Phase 2 完成 & Phase 3 应用实测完成**（内核 `#13`）：`rmx_drm_render=1` 开启 `/dev/dri/renderD128`，`phoc` 以 `WLR_RENDERER=gles2` 作为默认桌面（含 `gpu/zink_sync_shim/` fd 泄漏修复、`0003` 缩略图 LINEAR 补丁与运行期自动回退 `pixman` 守护）；Phase 3 实测 **Firefox ESR `153.9.0esr` WebGL 1.0 @ 53.0 FPS**（硬件 Mali-G57 via Zink）、**`mpv` 日常推荐 `--vo=wlshm`**（1080p 32.5–36.2 FPS，Zink `gpu+opengl` 降 CPU 70% 但帧率偏低）、中文输入法方案已评估。详见 [gpu/README.md](gpu/README.md) 与 [gpu/PHASE3_REPORT.md](gpu/PHASE3_REPORT.md) |
+| **GPU 3D 硬件加速 (Mali-G57)** | ✅ | **Phase 2 完成 & Phase 3 应用实测完成**（内核 `#13`）：`rmx_drm_render=1` 开启 `/dev/dri/renderD128`，`phoc` 以 `WLR_RENDERER=gles2` 作为默认桌面（含 `gpu/zink_sync_shim/` fd 泄漏修复、`0003` 缩略图 LINEAR 补丁与运行期自动回退 `pixman` 守护）；Phase 3 实测 **Firefox ESR `153.9.0esr` WebGL 1.0 @ 53.0 FPS**（硬件 Mali-G57 via Zink）。详见 [gpu/README.md](gpu/README.md) 与 [gpu/PHASE3_REPORT.md](gpu/PHASE3_REPORT.md) |
+| **硬件视频编解码 (MT6853 VDEC/VENC)** | ✅ | **零内核补丁打通**（2026-12-20）：极简隔离 32 位 Bionic `vpud`（`/opt/rmx-vcu` + `librmx_vpud_props.so` 关 UFO）+ `librmx_v4l2_ion.so`（MMAP↔ION DMABUF + MM21 16×32 解块 + `H265`↔`HEVC` 映射），实测 **1080p H.264 4.50×（CPU -64%）/ HEVC 5.34×（CPU -83%）硬解**、**720p H.264 3.53× / HEVC 5.83×（较软编快 53×）硬编**，支持 `ffmpeg` 与 `mpv`。详见 [vcodec/README.md](vcodec/README.md) |
+| **USB 双角色 / OTG 模式切换** | 🔧 | B0/B1 已落地：`init` 自动挂载 `configfs` 暴露 `g1`，[rmx-usb-mode](sdboot/debian_src/sbin/rmx-usb-mode) 支持 `status / gadget / host [--timeout] / confirm / off / recover` 与自动回退保护（待实机拔线外设验收 B2） |
 
 ---
 
@@ -70,6 +72,11 @@ linux_port-sdboot/
 │   ├── patches/                wsialloc → /dev/ion 与 phoc 补丁
 │   ├── config/                 udev 规则、malisx2 ICD manifest
 │   └── test/                   ION / Vulkan 零拷贝 / 3D 上屏测试与截图
+├── vcodec/                     MT6853 硬件视频编解码（V4L2 M2M + 隔离 Bionic vpud）
+│   ├── README.md               架构说明、提取构建步骤与 H.264/HEVC 实测数据
+│   ├── extract-vcu.py          从本地 Android 离线镜像提取极简 /opt/rmx-vcu（不入库闭源二进制）
+│   ├── vpud_props_shim/        32 位 ARM Bionic 属性覆盖 shim（关闭 UFO 压缩）
+│   └── v4l2_ion_shim/          64 位 V4L2 MMAP→ION DMABUF + MM21 解块 + H265/HEVC shim
 ├── gfx/                        静态图形栈（Alpine 面板 / X11 桥接 / 16 个 WMT 固件 / 字体）
 └── archive/v1-known-good/      早期 v1 静态图形栈二进制基线快照（含 SHA256SUMS）
 ```
@@ -141,5 +148,6 @@ sudo /usr/local/sbin/boot-switch to-android
 - [HARDWARE_MATRIX.md](HARDWARE_MATRIX.md) — 完整硬件功能矩阵与下一阶段规划
 - [gpu/README.md](gpu/README.md) — Mali-G57 GPU 3D 硬件加速（Phase 1 / Phase 2）完整部署与验收记录
 - [gpu/PHASE3_REPORT.md](gpu/PHASE3_REPORT.md) — GPU Phase 3 应用生态实测报告（Firefox WebGL / mpv / 中文输入法）
+- [vcodec/README.md](vcodec/README.md) — MT6853 硬件视频编解码（H.264/HEVC 硬解与硬编）架构与实测报告
 - [boot-switch/README.md](boot-switch/README.md) — Android 13 ↔ Debian 12 双系统切换设计与安全校验说明
 - [kernel/README.md](kernel/README.md) — 4.14.186 内核源码 10 项补丁清单与交叉编译说明
