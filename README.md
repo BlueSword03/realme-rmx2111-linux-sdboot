@@ -15,14 +15,16 @@ realme V5（RMX2111 / MT6853 / 天玑 720）的 **SD 卡无损双系统 Linux** 
 | **内核与启动链** | ✅ | 自编内核构建 **`#13`**（`4.14.186-by-sanba-coolapk@sanba`，`CONFIG_VT=y` + `KVM` + `DRIVER_RENDER` + cmdline 隔离）；源码含 **10 项 SD-Boot 补丁**（`#1–#5` @ `8dcf558cb`、`#6–#9` @ `8dddbad10`、`#10` @ `d9c2c9222`）+ KVM 线独立补丁（`8156faa45`，不计入 10 项），均已入内核仓库版本控制，详见 [kernel/README.md](kernel/README.md)。ramdisk `init.c` 已改为非阻塞串口（`caa73d6`），**实机支持完全拔线冷启直达桌面** |
 | **Android 13 ↔ Debian 12 双系统切换** | ✅ | 双端一键切换工具链（[boot-switch/README.md](boot-switch/README.md)），32 MiB 全量 SHA256 校验；**v1.3**（`4d3e029`，`rmx2111-boot-switch-v1.3.tar.gz`）已封装内核 `#13` + 非阻塞 `init.c`（`boot_linux.img` = `83657f74…`）、Android Material Design 3 APK（~9.5 MiB）与修复文字重影后的 Linux GTK3 脚本 |
 | **Debian 12 (`bookworm`, `arm64`) + Phosh 0.24** | ✅ | 4090 MiB FAT32 兼容 ext4 rootfs（`sdboot/out/debian.ext4` 已重打包对齐，含全部最新 overlay）、`phoc` 0.24 (`WLR_RENDERER=gles2`) 绑 A76 大核、XWayland、`squeekboard`、GNOME Settings 43.6（关于设备完整显示处理器 `MediaTek Dimensity 720 (MT6853) × 8` 与显卡 `Mali-G57`）、完整中英双向切换与简体中文化（`rmx-localed` + `AccountsService`） |
-| **显示、背光、DPMS 与多点触控** | ✅ | 原生 DRM/KMS 1080×2400 @60Hz、标准 `/sys/class/backlight/lcd-backlight` + 自动亮度、电源键真硬件 DSI 息屏/亮屏与长按关机菜单、Novatek 触屏全正常 |
+| **显示、背光、DPMS、高刷与触屏中文输入** | ✅ | 原生 DRM/KMS 1080×2400，[rmx-refresh-rate](sdboot/debian_src/usr/local/bin/rmx-refresh-rate) 支持 **60/90Hz 热切换与持久化**（VBLANK 实测 60.23/90.34 Hz）；标准背光 + 自动亮度、真硬件 DSI 息屏/亮屏、Novatek 触屏；内置 [rmx-zh-osk](sdboot/debian_src/usr/local/bin/rmx-zh-osk) 纯触屏智能拼音软键盘（`GtkLayerShell` + `libpinyin` + `wtype`） |
 | **无线网络（Wi-Fi + 蓝牙 5.2 + USB RNDIS）** | ✅ | 2.4G/5G 80MHz Wi-Fi（NetworkManager，5 GHz 80 MHz 链路协商速率 390 Mbps，非 iperf 吞吐）、蓝牙 5.2（`/dev/stpbt` ↔ `/dev/vhci` + BlueZ + A2DP + `rmx-rfkill-daemon`）、USB RNDIS/串口共存 |
+| **GPS/北斗定位 & 硬件 FM 收音机** | ✅ | **零内核补丁打通**（2026-12-20）：隔离 64 位 `mnld`（[gnss/README.md](gnss/README.md)）+ [rmx-gnss](sdboot/debian_src/usr/local/bin/rmx-gnss) 桥接标准 NMEA 0183 `/dev/rmx-gnss`（GPS/北斗/GLONASS/Galileo/QZSS 全星座）；[rmx-fm](sdboot/debian_src/usr/local/bin/rmx-fm) 驱动 MT6631 `/dev/fm`（`0x6631` + `CONNSYS_I2S → PipeWire` 实时播放） |
 | **音频（扬声器 / 麦克风 / 3.5mm 耳机 / 蓝牙）** | ✅ | ALSA UCM2（`mt6853-mt6359`）+ PipeWire/WirePlumber + `rmx-jack-daemon` 3/4 段耳机自动热切换 + `mpv` 热切换播放 |
 | **传感器、震动与手电筒** | ✅ | `rmx-sensor-proxy` 桥接 `/dev/hf_manager`（四方向自动旋转 + 环境光自动亮度 + 倾斜补偿指南针 + 距离传感器）、`feedbackd` 线性马达震动、MT6360 后置手电筒 |
 | **电源、电池与深度休眠 (MTK SPM)** | ✅ | `oplus_charger.std_psy=1` 标准 Linux ABI + `upower` + `rmx-lowbatt-guard` 低电安全关机；**零内核补丁打通真硬件休眠**（`loginctl suspend` / `rtcwake` 实测进入 `[SPM] Suspended`），支持 **实体电源键 (`pwrkey`) 与 RTC 双路唤醒**，[50-rmx-sleep](sdboot/debian_src/lib/elogind/system-sleep/50-rmx-sleep) 挂起前 DPMS 熄屏消除解锁闪烁；**3 分钟拔线实测待机 ~60 mA（~1.2%/h，较仅息屏 ~147 mA 降 2.5×）** |
 | **GPU 3D 硬件加速 (Mali-G57)** | ✅ | **Phase 2 完成 & Phase 3 应用实测完成**（内核 `#13`）：`rmx_drm_render=1` 开启 `/dev/dri/renderD128`，`phoc` 以 `WLR_RENDERER=gles2` 作为默认桌面（含 `gpu/zink_sync_shim/` fd 泄漏修复、`0003` 缩略图 LINEAR 补丁与运行期自动回退 `pixman` 守护）；Phase 3 实测 **Firefox ESR `153.9.0esr` WebGL 1.0 @ 53.0 FPS**（硬件 Mali-G57 via Zink）。详见 [gpu/README.md](gpu/README.md) 与 [gpu/PHASE3_REPORT.md](gpu/PHASE3_REPORT.md) |
-| **硬件视频编解码 (MT6853 VDEC/VENC)** | ✅ | **零内核补丁打通**（2026-12-20）：极简隔离 32 位 Bionic `vpud`（`/opt/rmx-vcu` + `librmx_vpud_props.so` 关 UFO）+ `librmx_v4l2_ion.so`（MMAP↔ION DMABUF + MM21 16×32 解块 + `H265`↔`HEVC` 映射），实测 **1080p H.264 4.50×（CPU -64%）/ HEVC 5.34×（CPU -83%）硬解**、**720p H.264 3.53× / HEVC 5.83×（较软编快 53×）硬编**，支持 `ffmpeg` 与 `mpv`。详见 [vcodec/README.md](vcodec/README.md) |
+| **硬件视频编解码 & `mpv` 硬件渲染** | ✅ | **零内核补丁打通**（2026-12-20）：极简隔离 32 位 Bionic `vpud`（`/opt/rmx-vcu` + `librmx_vpud_props.so` 关 UFO）+ `librmx_v4l2_ion.so`（MMAP↔ION DMABUF + MM21 16×32 解块 + `H265`↔`HEVC` 映射 + FFmpeg 5.1 `POLLERR` 修复），实测 `ffmpeg` **1080p H.264 4.50× / HEVC 5.34× 硬解**、**720p H.264 3.53× / HEVC 5.83× 硬编**；[rmx-mpv](sdboot/debian_src/usr/local/bin/rmx-mpv) + `mpv.desktop` 集成硬件解码与 **原生 Mali-G57 Vulkan GPU 渲染**，1080p HEVC 达 **35.6 fps / CPU 降 81%**（详见 [vcodec/README.md](vcodec/README.md)） |
 | **USB 双角色 / OTG 模式切换** | ✅ | **零内核补丁实机验收通过**（2026-12-20）：`init` 自动挂载 `configfs` 暴露 `g1`，[rmx-usb-mode](sdboot/debian_src/sbin/rmx-usb-mode) 与 Phosh [USB 模式切换](sdboot/debian_src/usr/local/bin/rmx-usb-mode-gui) GTK3 应用支持 Gadget ↔ OTG Host (5V Boost + xHCI) ↔ 仅充电切换、60s 自动回退保护与 OTG Host `elogind` 防休眠锁；实机验证 USB 声卡（`usb 1-1` + `snd_usb_audio` + PipeWire）即插即用、拔出/超时自动无损回退 RNDIS+ACM |
+| **ARM64 KVM 硬件虚拟化** | ✅ | `/dev/kvm`（EL2，API 12，8 vCPU）支持 `kvm` 组普通用户免 root 运行，[test-kvm.py](sdboot/tools/test-kvm.py) 实机验证 EL2 AArch64 客户机执行与 `KVM_EXIT_MMIO` 写回通过 |
 
 ---
 
@@ -77,7 +79,11 @@ linux_port-sdboot/
 │   ├── README.md               架构说明、提取构建步骤与 H.264/HEVC 实测数据
 │   ├── extract-vcu.py          从本地 Android 离线镜像提取极简 /opt/rmx-vcu（不入库闭源二进制）
 │   ├── vpud_props_shim/        32 位 ARM Bionic 属性覆盖 shim（关闭 UFO 压缩）
-│   └── v4l2_ion_shim/          64 位 V4L2 MMAP→ION DMABUF + MM21 解块 + H265/HEVC shim
+│   └── v4l2_ion_shim/          64 位 V4L2 MMAP→ION DMABUF + MM21 解块 + H265/HEVC + POLLERR shim
+├── gnss/                       GPS / 北斗多星座 GNSS（隔离 64 位 Bionic mnld + NMEA 桥接）
+│   ├── README.md               架构说明、提取构建步骤与 NMEA 验收记录
+│   ├── extract-gnss.py         从本地 Android 离线镜像提取极简 /opt/rmx-gnss（不入库闭源二进制）
+│   └── mnld_props_shim/        64 位 Bionic 属性 shim（connsys/nvram/chipid）
 ├── gfx/                        静态图形栈（Alpine 面板 / X11 桥接 / 16 个 WMT 固件 / 字体）
 └── archive/v1-known-good/      早期 v1 静态图形栈二进制基线快照（含 SHA256SUMS）
 ```

@@ -15,14 +15,16 @@
 | **启动与存储** | **SD-Boot 无损启动** | ✅ | UFS 系统/数据分区零触碰；仅替换 `boot` 分区 ramdisk，经 `mmcblk0p1` 上 ext4 镜像 `switch_root` 启动。`init.c` 串口已改为 `O_NONBLOCK` + `poll` 非阻塞写（`caa73d6`），**实机确认完全不插 USB 线可直接冷启进桌面**，插线/热插拔时串口与 RNDIS 仍正常。 |
 | | **Android 13 ↔ Debian 12 双端一键切换** | ✅ | [boot-switch/README.md](boot-switch/README.md)；Android 侧 APK + 快捷磁贴、Linux 侧桌面图标双向一键切换，32 MiB 刷前/刷后全量 SHA256 校验；Linux 侧已升级至内核 `#13`（含非阻塞 `init.c`，`83657f74…`），Android 侧当前为 `#12` / v1.2（Material Design 3 + Gradle APK、Linux GTK3 文字重影修复 `0c69817`）。 |
 | | **Rootfs 存储空间** | ✅ | 保持 FAT32（兼容 Android 10–17 零误弹格式化），无损扩容至 **4090 MiB**（可用 ~1.2 GiB，262,144 inodes），`e2fsck` 0 错误；[mkdebian.sh](sdboot/mkdebian.sh) 默认同步为 4090 MiB。 |
-| **显示与交互** | **LCD 显示输出 (1080×2400)** | ✅ | MTK DRM/KMS（`/dev/dri/card0` + `/dev/dri/renderD128`）+ `phoc` 0.24 (`WLR_RENDERER=gles2`) / `Phosh` 0.24（绑 A76 大核）+ XWayland + `squeekboard` + GNOME Settings 43.6；已打通**完整中英双向切换与简体中文化**（`rmx-localed` + `AccountsService` + `rmx-locale-env` + Phosh/Mobile Settings 翻译补齐，`073dbf2`）。 |
+| **显示与交互** | **LCD 显示输出 (1080×2400 · 60/90Hz)** | ✅ | MTK DRM/KMS（`/dev/dri/card0` + `/dev/dri/renderD128`）+ `phoc` 0.24 (`WLR_RENDERER=gles2`) / `Phosh` 0.24（绑 A76 大核）+ XWayland + `squeekboard` + GNOME Settings 43.6；支持完整中英双向切换与简体中文化（`073dbf2`）；新增 [rmx-refresh-rate](sdboot/debian_src/usr/local/bin/rmx-refresh-rate) + Phosh 图标 [rmx-refresh-rate-gui](sdboot/debian_src/usr/local/bin/rmx-refresh-rate-gui) 支持 **60 Hz / 90 Hz 无缝热切换与开机持久化**（`DRM_IOCTL_WAIT_VBLANK` 实测 60.23 Hz ↔ 90.34 Hz，DPMS 熄亮屏保持 90.25 Hz）。 |
+| | **纯触屏中文智能拼音输入法** | ✅ | **零内核补丁自研上线**（2026-12-20）：[rmx-zh-osk](sdboot/debian_src/usr/local/bin/rmx-zh-osk)（`GtkLayerShell` `OVERLAY` 贴底停靠、`KeyboardMode.NONE` 不抢焦点 + `ctypes` 直调 `libpinyin.so.15` 50 MiB 智能整句词库 + `wtype` Wayland 全应用上屏），桌面「中文键盘」图标一键唤起/收起，仅额外依赖 `gir1.2-gtklayershell-0.1`（354 KiB）。 |
 | | **四方向自动旋转 & 方向锁定** | ✅ | [rmx-sensor-proxy](sdboot/debian_src/sbin/rmx-sensor-proxy) 桥接 MTK `/dev/hf_manager`（`lsm6dsm`）至 `net.hadess.SensorProxy`；实测正竖/左横/右横/倒竖、横屏触控自动映射、下拉快捷栏锁定（锁定时自动停采硬件省电）全部正常。 |
 | | **硬件背光调节 + 自动亮度** | ✅ | 内核 `leds_mtk_disp.std_bl=1` 标准 `/sys/class/backlight/lcd-backlight`（0–4095）+ [rmx-brightness-daemon](sdboot/debian_src/sbin/rmx-brightness-daemon)（gamma 1.8、防滑黑保底、持久化）；联动「设置 → 电源 → 自动亮度」与环境光传感器平滑调光（支持手动偏置 + DPMS 息屏保护）。 |
 | | **硬件息屏 / 亮屏 (DSI DPMS)** | ✅ | 内核 `#12` `rmx_linux_dpms=1` + `backlight.c` 判空修复；电源键短按真正关闭 DSI/背光，唤醒后自动恢复背光与触控，无 panic。 |
 | | **多点触控屏 (Novatek NT36672C)** | ✅ | `/dev/input/event2` + [fix-touch-abs](sdboot/debian_src/sbin/fix-touch-abs) + [61-rmx2111-touch.rules](sdboot/debian_src/etc/udev/rules.d/61-rmx2111-touch.rules)；单点/多点触控、旋转坐标对齐、息屏唤醒恢复均正常。 |
 | | **实体按键（电源/音量）** | ✅ | `/dev/input/event1`（`mtk-kpd`）；电源键短按亮息屏、长按 ≥1s 经 [rmx-session-daemon](sdboot/debian_src/sbin/rmx-session-daemon) 弹出 Phosh 原生关机/重启对话框（`elogind` + `polkitd`）；音量键原生调节 PipeWire 音量。 |
 | | **GPU 3D 硬件加速 (Mali-G57 MC3)** | ✅ | `/dev/mali0`（`mali valhall r32p1-01eac0`，JM ABI `11.31`）在线；开源 `malisx2` 0.7.0 提供 Vulkan 1.3（`1.3.368`）。**Phase 2 已完成**（2026-12-13，内核 `#13`，详见 [gpu/README.md](gpu/README.md)）：补丁 `#10`（`d9c2c9222`）用 cmdline `rmx_drm_render=1` 按需开启 `DRIVER_RENDER`，`/dev/dri/renderD128` 已出现且 `rmx` 可读写；`phoc` 以 `WLR_RENDERER=gles2` 点亮并暴露 **`zwp_linux_dmabuf_v1`**(v4)；`glmark2-es2-wayland` 完整 27 场景（`GL_RENDERER=zink Vulkan 1.3(Mali-G57)`，1080×2400 上屏），实测 Score 214–485。**fd 泄漏已修复**：根因是 Mesa 25.0.7 zink 在 `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` 返回 `ENOTTY` 的错误分支漏 `close(fd)`（MTK 4.14 内核未实现该 ioctl），用户态 `gpu/zink_sync_shim/librmx_dmabuf_sync.so` 填掉该 ioctl；`phoc` fd 从修复前 `53→1020` 变为 `50→55→57` 且不随帧数增长，`vkcube-wayland` 连跑 5 次 `Too many open files`=0。设置页 Graphics 已能显示 `zink Vulkan 1.3(Mali-G57 ...)`（`rmx-session-daemon` 补 `org.gnome.SessionManager.Renderer`）。**点开「设置」必崩的最后一个 bug 也已修复**：根因是 `phoc` 缩略图渲染目标写死 `DRM_FORMAT_MOD_INVALID`，补丁 `gpu/patches/0003-phoc-linear-modifier-thumbnail.patch` 改用 LINEAR 并检查缓冲绑定（详见 [gpu/README.md](gpu/README.md) §6.10）。**默认桌面已切为 `gles2`**：真实 Phosh 下连开关「设置 → 关于」5 次 `phoc` 同一 PID、`DRI3=0`、`assert=0`，实机动画流畅；`start-phosh` 另带**运行期**守护（任何时刻异常退出 → 存 `/tmp/phoc-gles2-crash.log` → 自动切回 `pixman` 亮屏，实测 5 s），`pixman` 仍可一键回退。|
-| | **硬件视频编解码 (V4L2 VCU)** | ✅ | **零内核补丁打通**（2026-12-20，详见 [vcodec/README.md](vcodec/README.md)）：隔离 32 位 Bionic `vpud`（`/opt/rmx-vcu` + [rmx-vpud](sdboot/debian_src/sbin/rmx-vpud) + `librmx_vpud_props.so` 关 UFO）+ `librmx_v4l2_ion.so`（MMAP↔ION DMABUF、MM21 16×32 解块、`H265`↔`HEVC` 映射），实测 1080p H.264 4.50×（CPU -64%）/ HEVC 5.34×（CPU -83%）硬解、720p H.264 3.53× / HEVC 5.83× 硬编，支持 `ffmpeg` 与 `mpv`。 |
+| | **硬件视频编解码 (V4L2 VCU) & `mpv` 日常集成** | ✅ | **零内核补丁打通并完成 `mpv` 硬件渲染集成**（2026-12-20，详见 [vcodec/README.md](vcodec/README.md)）：隔离 32 位 Bionic `vpud`（`/opt/rmx-vcu` + [rmx-vpud](sdboot/debian_src/sbin/rmx-vpud) + `librmx_vpud_props.so` 关 UFO）+ `librmx_v4l2_ion.so`（MMAP↔ION DMABUF、MM21 16×32 解块、`H265`↔`HEVC` 映射，**并修复 FFmpeg 5.1 `v4l2_context.c` 未初始化 CAPTURE 队列 `POLLERR` 空指针崩溃**）。`ffmpeg` 实测 1080p H.264 4.50×（CPU -64%）/ HEVC 5.34×（CPU -83%）硬解、720p H.264 3.53× / HEVC 5.83× 硬编；新增 [rmx-mpv](sdboot/debian_src/usr/local/bin/rmx-mpv) + [mpv.desktop](sdboot/debian_src/usr/share/applications/mpv.desktop)（`h264_v4l2m2m,hevc_v4l2m2m,` 自动软解兜底 + **原生 Mali-G57 Vulkan `--vo=gpu --gpu-context=waylandvk`**），1080p HEVC 播放从软解+`wlshm` 的 24.9 fps / 11.93s CPU 跃升至 **35.6 fps / 2.31s CPU（CPU 降 81%）**，H.264 降至 **2.21s CPU（降 70%）**。 |
+| | **ARM64 KVM 硬件虚拟化 (`/dev/kvm`)** | ✅ | 内核 EL2 KVM 已就绪（`KVM_API_VERSION=12`、支持 8 vCPU），普通用户 `rmx` 加入 `kvm` 组即可免 root 运行；[test-kvm.py](sdboot/tools/test-kvm.py) 实机以 `uid=1000` 在 EL2 客户机执行原生 AArch64 机器码并经 `KVM_EXIT_MMIO` 写回校验通过。 |
 | **电源与电池** | **电量 / 电压 / 电流 / 充电状态** | ✅ | 内核 `oplus_charger.std_psy=1` 标准 Linux µV/µA/µAh ABI，`upower` 与 Phosh 顶栏准确显示电量、充放电状态（PD 3.0 15W 正常）。 |
 | | **低电量保护 / 安全关机重启** | ✅ | [rmx-lowbatt-guard](sdboot/debian_src/sbin/rmx-lowbatt-guard)（未充电 ≤3% 连续 30s 自动 `sync && poweroff` 防损 SD 卡 ext4）+ `elogind` (`CanPowerOff=yes`, `CanReboot=yes`)。 |
 | | **深度休眠 (`mem` / MTK SPM)** | ✅ | **零内核补丁实机验收通过**（2026-12-20）：MT6853 经 `s2idle` + MTK LPM/SPM 实现真硬件休眠（`freezer`/`devices`/`platform` 全部 0 报错、`rtcwake` 与 `loginctl suspend` 均实测进入 `[SPM] Suspended`）；支持 **RTC (`mt6359-rtc`) 与实体电源键 (`pwrkey` IRQ 319/320) 双路唤醒**，SD 卡（`msdc1`）、Wi-Fi（NetworkManager 自动停启）、桌面与 `vpud` 均正常恢复。[50-rmx-sleep](sdboot/debian_src/lib/elogind/system-sleep/50-rmx-sleep) 在挂起前先经 Phosh DPMS 熄屏并 `sync`，已消除解锁下半屏闪烁与 DRM `pending event` 报错；[rmx-usb-mode](sdboot/debian_src/sbin/rmx-usb-mode) 在 OTG Host 模式下自动持有 `elogind` `block` 级防休眠锁。**3 分钟拔线实测待机功耗 ~60 mA（~1.2%/h，~83 小时待机）**，较仅息屏浅待机（~147 mA）降低 2.5×、较亮屏空闲（~372 mA）降低 6.2×（注：未使用的 LK 上电 `MD1` 基带占用 `26M_off_pct`，保持零内核改动收尾）。 |
@@ -44,7 +46,9 @@
 | | **陀螺仪 (`lsm6dsm`)** | 🟡 | `/dev/hf_manager`（`type=4`）底层在线可读（`rmx-sensor-proxy --probe` 可直接读取 rad/s）；Linux 标准桌面暂无统一消费者接口。 |
 | | **摄像头（前后置）** | ⬜ | MTK 私有 ISP 6.0 闭源管线（`/dev/kd_camera_hw` + `/dev/seninf` + `/dev/camera-isp/dip` + `/dev/ccu`），无标准 V4L2 摄像头节点；适配需 Halium/HAL3 容器桥接（约 2–3 周）。 |
 | | **侧边指纹识别** | ⬜ | 闭源 TEE/TA 驱动，Linux 下无开源协议栈。 |
-| | **GPS / 北斗 / NFC (`st21nfc`)** | ⬜ | MTK `mnld` 闭源定位服务与 NFC 尚未接入 Linux 生态。 |
+| | **GPS / 北斗多星座 GNSS 定位** | ✅ | **零内核补丁打通**（2026-12-20，详见 [gnss/README.md](gnss/README.md)）：隔离 64 位 Bionic `mnld`（`/opt/rmx-gnss`，仅 7.15 MiB + `librmx_mnld_props.so`）驱动 `/dev/stpgps` + `/dev/gps_emi`，经 [rmx-gnss](sdboot/debian_src/usr/local/bin/rmx-gnss) 桥接为标准 NMEA 0183 虚拟串口 `/dev/rmx-gnss`；实机稳定输出 GPS / 北斗 / GLONASS / Galileo / QZSS 全星座 NMEA 句流（`$GNGGA`/`$GNGSA`/`$GNRMC`/`$GNVTG`），停止后零残留、零待机功耗。 |
+| | **硬件 FM 调频收音机 (`/dev/fm`)** | ✅ | **零内核补丁打通**（2026-12-20）：提取 3 个微型 MT6631 FM 固件（~2.5 KiB）至 `/lib/firmware/`，[rmx-fm](sdboot/debian_src/usr/local/bin/rmx-fm) 直调 `/dev/fm` ioctl（识别芯片 `0x6631`、`RDS_SUPPORT=1`、`POWERUP OK`），支持 `info`/`scan`/`seek`/`tune <MHz> --play`（经 `CONNSYS_I2S → ALSA hw:0,11 → PipeWire` 实时播放，退出自动复原混音通路并断电；插 3.5mm 有线耳机作天线）。 |
+| | **NFC** | ⬜ | 国行版 realme V5（RMX2111）无 NFC 芯片（无 `/dev/st21nfc` 设备节点）。 |
 
 ---
 
@@ -69,6 +73,11 @@
 | [rmx-vpud](sdboot/debian_src/sbin/rmx-vpud) | `/init` / `root` | 启动隔离 32 位 Bionic `vpud` 守护进程（注入 `librmx_vpud_props.so`），为 V4L2 M2M 硬解编提供 VCU 服务 |
 | [rmx-usb-mode](sdboot/debian_src/sbin/rmx-usb-mode) + [rmx-usb-mode-gui](sdboot/debian_src/usr/local/bin/rmx-usb-mode-gui) | 按需 / `root` (sudo) | USB Gadget ↔ OTG Host ↔ 仅充电切换、60s 自动回退保护与 OTG Host `elogind` 防休眠锁 |
 | [50-rmx-sleep](sdboot/debian_src/lib/elogind/system-sleep/50-rmx-sleep) | `elogind` 挂起前后 / `root` | 挂起前经 Phosh DPMS 熄屏释放 CRTC0 并 `sync`（消除解锁闪烁与 DRM `pending event` 报错），记录 `/var/log/rmx-sleep.log` |
+| [rmx-refresh-rate](sdboot/debian_src/usr/local/bin/rmx-refresh-rate) + [rmx-refresh-rate-gui](sdboot/debian_src/usr/local/bin/rmx-refresh-rate-gui) | 按需 + `start-phosh` / `rmx` | 60 Hz / 90 Hz 屏幕刷新率切换（`wlr-randr` + `/etc/rmx-refresh-rate` 开机自动恢复） |
+| [rmx-gnss](sdboot/debian_src/usr/local/bin/rmx-gnss) | 按需 / `root` | 启停隔离 64 位 `mnld`（`/opt/rmx-gnss`）并桥接 `/dev/rmx-gnss` 标准 NMEA 0183 虚拟串口 |
+| [rmx-fm](sdboot/debian_src/usr/local/bin/rmx-fm) | 按需 / `root` | MT6631 `/dev/fm` 硬件收音机调频/搜台工具，支持 `CONNSYS_I2S → PipeWire` 实时播放 |
+| [rmx-zh-osk](sdboot/debian_src/usr/local/bin/rmx-zh-osk) | 按需 / `rmx` | `GtkLayerShell` + `libpinyin.so.15` + `wtype` 纯触屏中文智能拼音软键盘（桌面「中文键盘」图标） |
+| [rmx-mpv](sdboot/debian_src/usr/local/bin/rmx-mpv) | 按需 / `rmx` | 自动预载 `librmx_v4l2_ion.so` + 原生 Mali-G57 Vulkan GPU VO（`waylandvk`）的硬解播放器封装（H.264/HEVC 硬解 + 自动软解回退） |
 
 ---
 
@@ -135,14 +144,14 @@
 - **运行期崩溃自动回退**：`start-phosh` 在 `gles2` 桌面点亮后常驻 `__guard`，任何时刻 `phoc` 异常退出都会保存 `/tmp/phoc-gles2-crash.log` 并自动切回 `pixman` 亮屏（实测 SIGABRT 后 5 s）；
 - **默认桌面：`gles2`**（已修好且带运行期守护）；`pixman` 仍可一键回退（`start-phosh pixman`）。
 
-**Phase 3（应用生态验证）：🟡 已完成实测（2026-12-13，详见 [gpu/PHASE3_REPORT.md](gpu/PHASE3_REPORT.md)）**
+**Phase 3（应用生态验证）：✅ 已全部完成（2026-12-20，历史基线见 [gpu/PHASE3_REPORT.md](gpu/PHASE3_REPORT.md)）**
 - **浏览器 WebGL（Firefox ESR `153.9.0esr`）**：✅ 原生 Wayland（`MOZ_ENABLE_WAYLAND=1` + `zink-env.sh`）实测 **WebGL 1.0 达 53.0 FPS**，识别硬件 Mali GPU（反指纹归类 `Mali-G51, or similar`，非 `llvmpipe`）；
-- **`mpv` 视频播放**：🟡 `--vo=gpu --gpu-context=wayland --gpu-api=opengl` 可走 Zink/Mali-G57 且 CPU 降约 70%、fd 零泄漏，但 1080p 帧率仅 8–9 FPS 且截屏黑帧，`--gpu-api=vulkan` 暂不可用，日常播放仍建议 `--vo=wlshm`（32–36 FPS）；
-- **触屏中文输入法**：🟡 `squeekboard` 原生无中文布局，`fcitx5` 依赖 476 MiB 偏重，`ibus` 与 Debian 12 `squeekboard` 候选框协同仍不完善（外接键盘可走 `fcitx5`，纯触屏待后续评估 `phosh-osk-stub`/`maliit-keyboard`）。
+- **`mpv` 视频播放**：✅ 已通过 [rmx-mpv](sdboot/debian_src/usr/local/bin/rmx-mpv) 打通 **MT6853 V4L2 M2M 硬解 + 原生 Mali-G57 Vulkan GPU 渲染（`--vo=gpu --gpu-context=waylandvk --gpu-api=vulkan`）**：1080p HEVC 实测 **35.6 fps / 2.31s CPU（较软解+`wlshm` 省 81% CPU，较软解+Vulkan 省 55% CPU）**，1080p H.264 实测 **35.7 fps / 2.21s CPU（省 70% CPU）**，且支持 VP9/AV1/MPEG4 自动软解兜底；
+- **触屏中文输入法**：✅ 已自研上线 [rmx-zh-osk](sdboot/debian_src/usr/local/bin/rmx-zh-osk)（`GtkLayerShell` + `libpinyin.so.15` + `wtype`），仅需 354 KiB `gir1.2-gtklayershell-0.1`，不抢焦点、全 Wayland 应用通用上屏。
 
 > 已淘汰路线：闭源 `libmali`（全志 A523 版证伪）与 `libhybris`（Bionic + 48 个 Android 库）均降为兜底/放弃，主路线锁定「开源 `malisx2`（Vulkan 1.3）+ Mesa Zink（GLES 3.2/GL over Vulkan）」。
 
-### 其他可选进阶项
-- **深度休眠（`mem` / S3）**：测试整机挂起与 Wi-Fi/BT/触控唤醒恢复，显著提升息屏待机续航。
-- **开机速度优化**：精简 `debian_src/init` 与 `start-phosh` 的重复 `usermod`/`chown`/串行 `sleep`，将拔线冷启耗时从 ~34 s 进一步压低。
-- **纯触屏中文输入法 & 摄像头（远期 / 低优先级）**：评估 `phosh-osk-stub`/`maliit-keyboard`；摄像头若未来走通 `libhybris` 基础设施，再评估 Android HAL3 容器 + `v4l2loopback` 桥接。
+### 已完成优化与远期可选进阶项
+- **深度休眠（`mem` / MTK SPM）**：✅ 已零内核补丁验收通过（~60 mA / ~1.2%/h，支持电源键与 RTC 双路唤醒，见总表）。
+- **开机速度优化**：✅ 已完成 `debian_src/init` 与 `start-phosh` 并行化精简（精简 `udevadm settle`、`NetworkManager` 后台并行、跳过冗余 `7× usermod` 与全目录 `chown -R`、复用已运行 `seatd`、后台写入 `gsettings`），预计削减约 12–18 s 冷启耗时。
+- **摄像头 / 指纹 / 蜂窝基带（远期 / 闭源受限）**：摄像头（MTK ISP 6.0）、指纹（Goodix TEE TA）与 5G 基带（`ccci`/`md1`）强依赖闭源 Android HAL/TEE，留作未来 Halium/独立容器方向。
