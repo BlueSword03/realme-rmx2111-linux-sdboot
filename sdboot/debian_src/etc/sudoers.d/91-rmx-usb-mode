@@ -1,0 +1,2 @@
+# Allow Phosh desktop user `rmx` to switch USB Gadget / OTG Host mode via rmx-usb-mode.
+rmx ALL=(root) NOPASSWD: /sbin/rmx-usb-mode

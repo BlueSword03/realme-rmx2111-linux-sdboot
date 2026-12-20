@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=USB Mode Switch
+Name[zh_CN]=USB 模式切换
+Comment=Switch RMX2111 between USB RNDIS/ACM Gadget, OTG Host (5V), and Charge-Only
+Comment[zh_CN]=在 USB 网络串口 (Gadget)、OTG 主机 (5V) 与仅充电模式间安全切换
+Exec=/usr/local/bin/rmx-usb-mode-gui
+Icon=rmx-usb-mode
+Terminal=false
+Categories=System;Settings;
+StartupNotify=true
+X-Purism-FormFactor=Workstation;Mobile;

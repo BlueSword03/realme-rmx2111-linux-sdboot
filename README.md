@@ -22,7 +22,7 @@ realme V5（RMX2111 / MT6853 / 天玑 720）的 **SD 卡无损双系统 Linux** 
 | **电源与电池** | ✅ | `oplus_charger.std_psy=1` 标准 Linux ABI + `upower` + `rmx-lowbatt-guard` 低电安全关机（深度休眠 S3 暂搁置） |
 | **GPU 3D 硬件加速 (Mali-G57)** | ✅ | **Phase 2 完成 & Phase 3 应用实测完成**（内核 `#13`）：`rmx_drm_render=1` 开启 `/dev/dri/renderD128`，`phoc` 以 `WLR_RENDERER=gles2` 作为默认桌面（含 `gpu/zink_sync_shim/` fd 泄漏修复、`0003` 缩略图 LINEAR 补丁与运行期自动回退 `pixman` 守护）；Phase 3 实测 **Firefox ESR `153.9.0esr` WebGL 1.0 @ 53.0 FPS**（硬件 Mali-G57 via Zink）。详见 [gpu/README.md](gpu/README.md) 与 [gpu/PHASE3_REPORT.md](gpu/PHASE3_REPORT.md) |
 | **硬件视频编解码 (MT6853 VDEC/VENC)** | ✅ | **零内核补丁打通**（2026-12-20）：极简隔离 32 位 Bionic `vpud`（`/opt/rmx-vcu` + `librmx_vpud_props.so` 关 UFO）+ `librmx_v4l2_ion.so`（MMAP↔ION DMABUF + MM21 16×32 解块 + `H265`↔`HEVC` 映射），实测 **1080p H.264 4.50×（CPU -64%）/ HEVC 5.34×（CPU -83%）硬解**、**720p H.264 3.53× / HEVC 5.83×（较软编快 53×）硬编**，支持 `ffmpeg` 与 `mpv`。详见 [vcodec/README.md](vcodec/README.md) |
-| **USB 双角色 / OTG 模式切换** | 🔧 | B0/B1 已落地：`init` 自动挂载 `configfs` 暴露 `g1`，[rmx-usb-mode](sdboot/debian_src/sbin/rmx-usb-mode) 支持 `status / gadget / host [--timeout] / confirm / off / recover` 与自动回退保护（待实机拔线外设验收 B2） |
+| **USB 双角色 / OTG 模式切换** | 🔧 | B0/B1/B4 已落地：`init` 自动挂载 `configfs` 暴露 `g1`，[rmx-usb-mode](sdboot/debian_src/sbin/rmx-usb-mode) 支持 `status / gadget / host [--timeout] / confirm / off / recover` 与自动回退保护，Phosh 桌面已集成 [USB 模式切换](sdboot/debian_src/usr/local/bin/rmx-usb-mode-gui) GTK3 应用与无密码受限 sudoers（待实机拔线外设验收 B2） |
 
 ---
 
