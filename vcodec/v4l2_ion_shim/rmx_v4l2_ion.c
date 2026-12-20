@@ -16,6 +16,9 @@
  *   5. Filters decoder CAPTURE_MPLANE to standard NV12/YV12 and maps M21S/MM21
  *      16x32 block-tiled frames to linear NV12 into a separate CPU-cached shadow
  *      buffer on DQBUF (keeping hardware DPB reference frames in ION untouched!).
+ *   6. Suppresses spurious POLLERR on uninitialized decoder CAPTURE queues so
+ *      FFmpeg 5.1's v4l2_dequeue_v4l2buf() (used by mpv) doesn't NULL-deref
+ *      capture->buffers when polling with timeout=0 before the first packet.
  *
  * Zero kernel modifications required.
  */
@@ -24,7 +27,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/videodev2.h>
+#include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -104,6 +109,8 @@ static void *(*real_mmap)(void *, size_t, int, int, int, off_t) = NULL;
 static void *(*real_mmap64)(void *, size_t, int, int, int, off64_t) = NULL;
 static int (*real_munmap)(void *, size_t) = NULL;
 static int (*real_close)(int) = NULL;
+static int (*real_poll)(struct pollfd *, nfds_t, int) = NULL;
+static int (*real_ppoll)(struct pollfd *, nfds_t, const struct timespec *, const sigset_t *) = NULL;
 
 static void init_syms(void) {
     if (!real_ioctl)  real_ioctl  = dlsym(RTLD_NEXT, "ioctl");
@@ -111,6 +118,8 @@ static void init_syms(void) {
     if (!real_mmap64) real_mmap64 = dlsym(RTLD_NEXT, "mmap64");
     if (!real_munmap) real_munmap = dlsym(RTLD_NEXT, "munmap");
     if (!real_close)  real_close  = dlsym(RTLD_NEXT, "close");
+    if (!real_poll)   real_poll   = dlsym(RTLD_NEXT, "poll");
+    if (!real_ppoll)  real_ppoll  = dlsym(RTLD_NEXT, "ppoll");
     if (g_debug < 0) {
         const char *e = getenv("RMX_V4L2_DEBUG");
         g_debug = (e && *e && strcmp(e, "0") != 0) ? 1 : 0;
@@ -687,4 +696,52 @@ int close(int fd) {
     }
     pthread_mutex_unlock(&g_lock);
     return real_close(fd);
+}
+
+/* Work around FFmpeg 5.1 v4l2_context.c NULL-deref: mpv calls
+ * avcodec_receive_frame() before sending the first packet, which invokes
+ * poll(fd, POLLIN|POLLRDNORM|POLLPRI, 0) before capture REQBUFS/STREAMON.
+ * videobuf2 returns POLLERR on an uninitialized capture queue, causing
+ * FFmpeg 5.1's timeout==0 POLLERR loop to dereference ctx->buffers (NULL). */
+static int filter_v4l2_poll_result(struct pollfd *fds, nfds_t nfds, int rc) {
+    if (rc <= 0 || !fds) return rc;
+    int adjusted = rc;
+    for (nfds_t i = 0; i < nfds; i++) {
+        if (fds[i].events & (POLLIN | POLLRDNORM)) {
+            int uninit_dec_cap = 0;
+            int is_tracked_dec = 0;
+            pthread_mutex_lock(&g_lock);
+            struct v4l2_fd_state *st = find_fd_locked(fds[i].fd);
+            if (st && st->is_dec) {
+                is_tracked_dec = 1;
+                if (!st->q[1].shimmed)
+                    uninit_dec_cap = 1;
+            }
+            pthread_mutex_unlock(&g_lock);
+            if (is_tracked_dec && (fds[i].revents & POLLERR)) {
+                DBG("poll dec fd=%d ev=0x%x rev=0x%x uninit_cap=%d",
+                    fds[i].fd, fds[i].events, fds[i].revents, uninit_dec_cap);
+            }
+            if (uninit_dec_cap && (fds[i].revents & POLLERR) &&
+                !(fds[i].revents & (POLLIN | POLLRDNORM | POLLPRI))) {
+                fds[i].revents &= ~(POLLERR | POLLOUT | POLLWRNORM);
+                if (fds[i].revents == 0 && adjusted > 0) adjusted--;
+                DBG("poll suppressed pre-init POLLERR on dec fd=%d (adj=%d)", fds[i].fd, adjusted);
+            }
+        }
+    }
+    if (adjusted == 0) errno = 0;
+    return adjusted;
+}
+
+int poll(struct pollfd *fds, nfds_t nfds, int timeout) {
+    init_syms();
+    int rc = real_poll(fds, nfds, timeout);
+    return filter_v4l2_poll_result(fds, nfds, rc);
+}
+
+int ppoll(struct pollfd *fds, nfds_t nfds, const struct timespec *tmo_p, const sigset_t *sigmask) {
+    init_syms();
+    int rc = real_ppoll(fds, nfds, tmo_p, sigmask);
+    return filter_v4l2_poll_result(fds, nfds, rc);
 }
