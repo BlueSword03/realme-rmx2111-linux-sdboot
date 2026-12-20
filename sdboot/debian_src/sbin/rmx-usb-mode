@@ -37,6 +37,7 @@ BATT_CAP="/sys/class/power_supply/battery/capacity"
 RUN_DIR="/run/rmx-usb-mode"
 ROLLBACK_PID="$RUN_DIR/rollback.pid"
 ROLLBACK_DEADLINE="$RUN_DIR/rollback.deadline"
+INHIBIT_PID="$RUN_DIR/inhibit.pid"
 MODE_STATE="$RUN_DIR/requested_mode"
 LOG_FILE="/var/log/rmx-usb-mode.log"
 
@@ -112,6 +113,44 @@ rollback_remaining() {
     printf '%ss (pid=%s)\n' "$_rem" "$_pid"
 }
 
+sleep_inhibit_stop() {
+    if [ -r "$INHIBIT_PID" ]; then
+        _ipid=$(tr -dc '0-9' < "$INHIBIT_PID" 2>/dev/null || true)
+        if [ -n "$_ipid" ] && kill -0 "$_ipid" 2>/dev/null; then
+            pkill -P "$_ipid" 2>/dev/null || true
+            kill -TERM "$_ipid" 2>/dev/null || true
+            sleep 0.1
+            kill -KILL "$_ipid" 2>/dev/null || true
+        fi
+    fi
+    rm -f "$INHIBIT_PID" 2>/dev/null || true
+}
+
+sleep_inhibit_start() {
+    sleep_inhibit_stop
+    _inh=$(command -v elogind-inhibit 2>/dev/null || command -v systemd-inhibit 2>/dev/null || true)
+    [ -n "$_inh" ] || return 0
+    mkdir -p "$RUN_DIR" 2>/dev/null || true
+    setsid "$_inh" --what=sleep --who=rmx-usb-mode \
+        --why="USB OTG Host active (xHCI suspend unsupported)" \
+        --mode=block sleep infinity >/dev/null 2>&1 </dev/null &
+    _ipid=$!
+    printf '%s\n' "$_ipid" > "$INHIBIT_PID" 2>/dev/null || true
+}
+
+sleep_inhibit_status() {
+    if [ ! -r "$INHIBIT_PID" ]; then
+        printf 'inactive\n'
+        return 0
+    fi
+    _ipid=$(tr -dc '0-9' < "$INHIBIT_PID" 2>/dev/null || true)
+    if [ -n "$_ipid" ] && kill -0 "$_ipid" 2>/dev/null; then
+        printf 'active (pid=%s)\n' "$_ipid"
+    else
+        printf 'inactive\n'
+    fi
+}
+
 restore_rndis_net() {
     _ipbin=$(command -v ip 2>/dev/null || echo '/bin/busybox ip')
     _i=0
@@ -137,6 +176,7 @@ do_gadget() {
     ensure_configfs || exit 1
     mkdir -p "$RUN_DIR" 2>/dev/null || true
     rollback_cancel
+    sleep_inhibit_stop
 
     if [ -w "$OTG_SWITCH" ]; then
         printf '0\n' > "$OTG_SWITCH" 2>/dev/null || true
@@ -173,6 +213,7 @@ do_off() {
     ensure_configfs || exit 1
     mkdir -p "$RUN_DIR" 2>/dev/null || true
     rollback_cancel
+    sleep_inhibit_stop
 
     if [ -w "$GADGET_DIR/UDC" ]; then
         printf '\n' > "$GADGET_DIR/UDC" 2>/dev/null || true
@@ -274,7 +315,8 @@ do_host() {
     }
 
     printf 'host\n' > "$MODE_STATE" 2>/dev/null || true
-    log "mode=host/drp-wait (g1 unbound, otg_switch=1, rollback=${_timeout}s)"
+    sleep_inhibit_start
+    log "mode=host/drp-wait (g1 unbound, otg_switch=1, rollback=${_timeout}s, sleep_inhibit=$(sleep_inhibit_status))"
     echo "[usb-mode] OTG Host (DRP) enabled. Unplug PC USB cable and attach OTG device."
     if [ "$_timeout" -gt 0 ] 2>/dev/null; then
         echo "[usb-mode] Auto-rollback to gadget in ${_timeout}s unless you run: rmx-usb-mode confirm"
@@ -329,6 +371,7 @@ rndis_ipv4       : ${_rndis_ip:-none}
 wifi_ipv4        : ${_wifi_ip:-none}
 battery_pct      : ${_batt}%
 rollback_timer   : $(rollback_remaining)
+sleep_inhibit    : $(sleep_inhibit_status)
 EOF
 }
 

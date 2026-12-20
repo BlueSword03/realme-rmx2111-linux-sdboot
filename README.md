@@ -8,7 +8,7 @@ realme V5（RMX2111 / MT6853 / 天玑 720）的 **SD 卡无损双系统 Linux** 
 
 ---
 
-## 当前状态总览（`debian` 分支 · 2026-12-14）
+## 当前状态总览（`debian` 分支 · 2026-12-20）
 
 | 能力 | 状态 | 说明 |
 |---|---|---|
@@ -19,10 +19,10 @@ realme V5（RMX2111 / MT6853 / 天玑 720）的 **SD 卡无损双系统 Linux** 
 | **无线网络（Wi-Fi + 蓝牙 5.2 + USB RNDIS）** | ✅ | 2.4G/5G 80MHz Wi-Fi（NetworkManager，5 GHz 80 MHz 链路协商速率 390 Mbps，非 iperf 吞吐）、蓝牙 5.2（`/dev/stpbt` ↔ `/dev/vhci` + BlueZ + A2DP + `rmx-rfkill-daemon`）、USB RNDIS/串口共存 |
 | **音频（扬声器 / 麦克风 / 3.5mm 耳机 / 蓝牙）** | ✅ | ALSA UCM2（`mt6853-mt6359`）+ PipeWire/WirePlumber + `rmx-jack-daemon` 3/4 段耳机自动热切换 + `mpv` 热切换播放 |
 | **传感器、震动与手电筒** | ✅ | `rmx-sensor-proxy` 桥接 `/dev/hf_manager`（四方向自动旋转 + 环境光自动亮度 + 倾斜补偿指南针 + 距离传感器）、`feedbackd` 线性马达震动、MT6360 后置手电筒 |
-| **电源与电池** | ✅ | `oplus_charger.std_psy=1` 标准 Linux ABI + `upower` + `rmx-lowbatt-guard` 低电安全关机（深度休眠 S3 暂搁置） |
+| **电源、电池与深度休眠 (MTK SPM)** | ✅ | `oplus_charger.std_psy=1` 标准 Linux ABI + `upower` + `rmx-lowbatt-guard` 低电安全关机；**零内核补丁打通真硬件休眠**（`loginctl suspend` / `rtcwake` 实测进入 `[SPM] Suspended`），支持 **实体电源键 (`pwrkey`) 与 RTC 双路唤醒**，[50-rmx-sleep](sdboot/debian_src/lib/elogind/system-sleep/50-rmx-sleep) 挂起前 DPMS 熄屏避免解锁闪烁 |
 | **GPU 3D 硬件加速 (Mali-G57)** | ✅ | **Phase 2 完成 & Phase 3 应用实测完成**（内核 `#13`）：`rmx_drm_render=1` 开启 `/dev/dri/renderD128`，`phoc` 以 `WLR_RENDERER=gles2` 作为默认桌面（含 `gpu/zink_sync_shim/` fd 泄漏修复、`0003` 缩略图 LINEAR 补丁与运行期自动回退 `pixman` 守护）；Phase 3 实测 **Firefox ESR `153.9.0esr` WebGL 1.0 @ 53.0 FPS**（硬件 Mali-G57 via Zink）。详见 [gpu/README.md](gpu/README.md) 与 [gpu/PHASE3_REPORT.md](gpu/PHASE3_REPORT.md) |
 | **硬件视频编解码 (MT6853 VDEC/VENC)** | ✅ | **零内核补丁打通**（2026-12-20）：极简隔离 32 位 Bionic `vpud`（`/opt/rmx-vcu` + `librmx_vpud_props.so` 关 UFO）+ `librmx_v4l2_ion.so`（MMAP↔ION DMABUF + MM21 16×32 解块 + `H265`↔`HEVC` 映射），实测 **1080p H.264 4.50×（CPU -64%）/ HEVC 5.34×（CPU -83%）硬解**、**720p H.264 3.53× / HEVC 5.83×（较软编快 53×）硬编**，支持 `ffmpeg` 与 `mpv`。详见 [vcodec/README.md](vcodec/README.md) |
-| **USB 双角色 / OTG 模式切换** | ✅ | **零内核补丁实机验收通过**（2026-12-20）：`init` 自动挂载 `configfs` 暴露 `g1`，[rmx-usb-mode](sdboot/debian_src/sbin/rmx-usb-mode) 与 Phosh [USB 模式切换](sdboot/debian_src/usr/local/bin/rmx-usb-mode-gui) GTK3 应用支持 Gadget ↔ OTG Host (5V Boost + xHCI) ↔ 仅充电切换与 60s 自动回退保护；实机验证 USB 声卡（`usb 1-1` + `snd_usb_audio` + PipeWire）即插即用、拔出/超时自动无损回退 RNDIS+ACM |
+| **USB 双角色 / OTG 模式切换** | ✅ | **零内核补丁实机验收通过**（2026-12-20）：`init` 自动挂载 `configfs` 暴露 `g1`，[rmx-usb-mode](sdboot/debian_src/sbin/rmx-usb-mode) 与 Phosh [USB 模式切换](sdboot/debian_src/usr/local/bin/rmx-usb-mode-gui) GTK3 应用支持 Gadget ↔ OTG Host (5V Boost + xHCI) ↔ 仅充电切换、60s 自动回退保护与 OTG Host `elogind` 防休眠锁；实机验证 USB 声卡（`usb 1-1` + `snd_usb_audio` + PipeWire）即插即用、拔出/超时自动无损回退 RNDIS+ACM |
 
 ---
 
@@ -52,8 +52,9 @@ linux_port-sdboot/
 │   │   │                       rmx-session-daemon、rmx-localed、rmx-bt-bridge、
 │   │   │                       rmx-rfkill-daemon、rmx-jack-daemon、rmx-haptics-bridge、
 │   │   │                       rmx-sensor-proxy、rmx-torch、rmx-lowbatt-guard、fix-touch-abs 等
-│   │   ├── etc/                udev / polkit / elogind / NetworkManager / dbus / bluetooth 配置
-│   │   └── usr/share/          ALSA UCM2 (mt6853-mt6359)、简体中文化 (.mo/.po) 与桌面入口
+│   │   ├── etc/                udev / polkit / elogind / NetworkManager / dbus / bluetooth / sudoers 配置
+│   │   ├── lib/elogind/        system-sleep 挂起前 DPMS 熄屏与日志钩子（50-rmx-sleep）
+│   │   └── usr/                ALSA UCM2 (mt6853-mt6359)、简体中文化 (.mo/.po)、GUI 工具与桌面入口
 │   ├── tools/                  rootfs overlay 重打包、基线固化与辅助脚本
 │   ├── bench/                  CPU 亲和性与性能基准测试脚本
 │   ├── init.c                  ramdisk 自建 init（非阻塞 USB 串口 + SD 扫描 + loop + switch_root）

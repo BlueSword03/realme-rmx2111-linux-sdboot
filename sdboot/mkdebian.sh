@@ -184,6 +184,12 @@ overlay() {
         mkdir -p "$RFS/etc/elogind/logind.conf.d"
         install -m 0644 "$DSRC/etc/elogind/logind.conf.d/10-rmx2111.conf" "$RFS/etc/elogind/logind.conf.d/10-rmx2111.conf"
     fi
+    if [[ -d "$DSRC/lib/elogind/system-sleep" ]]; then
+        mkdir -p "$RFS/lib/elogind/system-sleep"
+        for f in "$DSRC"/lib/elogind/system-sleep/*; do
+            [[ -f "$f" ]] && install -m 0755 "$f" "$RFS/lib/elogind/system-sleep/$(basename "$f")"
+        done
+    fi
     for rule in 50-rmx-power.rules 50-rmx-network.rules 50-rmx-locale.rules; do
         if [[ -f "$DSRC/etc/polkit-1/rules.d/$rule" ]]; then
             mkdir -p "$RFS/etc/polkit-1/rules.d"

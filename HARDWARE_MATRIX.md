@@ -1,6 +1,6 @@
 # RMX2111（realme V5 / MT6853）Debian 12 + Phosh 硬件功能矩阵
 
-> **更新日期**：2026-12-13  
+> **更新日期**：2026-12-20  
 > **目标设备**：realme V5（RMX2111 / MT6853 天玑 720 / 8 GB RAM / 1080×2400 90Hz LCD）  
 > **运行环境**：SD 卡无损双系统 · 内核 `4.14.186-by-sanba-coolapk@sanba #13`（`CONFIG_VT=y` + `KVM` + `DRIVER_RENDER` + cmdline 隔离）· Debian 12 (`bookworm`, `arm64`, `glibc`) · Mesa 25.0.7 (`bookworm-backports`) · Phosh 0.24 / `phoc` 0.24 (`WLR_RENDERER=gles2`)
 
@@ -22,16 +22,16 @@
 | | **多点触控屏 (Novatek NT36672C)** | ✅ | `/dev/input/event2` + [fix-touch-abs](sdboot/debian_src/sbin/fix-touch-abs) + [61-rmx2111-touch.rules](sdboot/debian_src/etc/udev/rules.d/61-rmx2111-touch.rules)；单点/多点触控、旋转坐标对齐、息屏唤醒恢复均正常。 |
 | | **实体按键（电源/音量）** | ✅ | `/dev/input/event1`（`mtk-kpd`）；电源键短按亮息屏、长按 ≥1s 经 [rmx-session-daemon](sdboot/debian_src/sbin/rmx-session-daemon) 弹出 Phosh 原生关机/重启对话框（`elogind` + `polkitd`）；音量键原生调节 PipeWire 音量。 |
 | | **GPU 3D 硬件加速 (Mali-G57 MC3)** | ✅ | `/dev/mali0`（`mali valhall r32p1-01eac0`，JM ABI `11.31`）在线；开源 `malisx2` 0.7.0 提供 Vulkan 1.3（`1.3.368`）。**Phase 2 已完成**（2026-12-13，内核 `#13`，详见 [gpu/README.md](gpu/README.md)）：补丁 `#10`（`d9c2c9222`）用 cmdline `rmx_drm_render=1` 按需开启 `DRIVER_RENDER`，`/dev/dri/renderD128` 已出现且 `rmx` 可读写；`phoc` 以 `WLR_RENDERER=gles2` 点亮并暴露 **`zwp_linux_dmabuf_v1`**(v4)；`glmark2-es2-wayland` 完整 27 场景（`GL_RENDERER=zink Vulkan 1.3(Mali-G57)`，1080×2400 上屏），实测 Score 214–485。**fd 泄漏已修复**：根因是 Mesa 25.0.7 zink 在 `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` 返回 `ENOTTY` 的错误分支漏 `close(fd)`（MTK 4.14 内核未实现该 ioctl），用户态 `gpu/zink_sync_shim/librmx_dmabuf_sync.so` 填掉该 ioctl；`phoc` fd 从修复前 `53→1020` 变为 `50→55→57` 且不随帧数增长，`vkcube-wayland` 连跑 5 次 `Too many open files`=0。设置页 Graphics 已能显示 `zink Vulkan 1.3(Mali-G57 ...)`（`rmx-session-daemon` 补 `org.gnome.SessionManager.Renderer`）。**点开「设置」必崩的最后一个 bug 也已修复**：根因是 `phoc` 缩略图渲染目标写死 `DRM_FORMAT_MOD_INVALID`，补丁 `gpu/patches/0003-phoc-linear-modifier-thumbnail.patch` 改用 LINEAR 并检查缓冲绑定（详见 [gpu/README.md](gpu/README.md) §6.10）。**默认桌面已切为 `gles2`**：真实 Phosh 下连开关「设置 → 关于」5 次 `phoc` 同一 PID、`DRI3=0`、`assert=0`，实机动画流畅；`start-phosh` 另带**运行期**守护（任何时刻异常退出 → 存 `/tmp/phoc-gles2-crash.log` → 自动切回 `pixman` 亮屏，实测 5 s），`pixman` 仍可一键回退。|
-| | **硬件视频编解码 (V4L2 VCU)** | ⬜ | `/dev/video1..3` 节点存在但 VCU 固件与标准 V4L2 接口不匹配，当前 `mpv` 走软解 + `wlshm`。 |
+| | **硬件视频编解码 (V4L2 VCU)** | ✅ | **零内核补丁打通**（2026-12-20，详见 [vcodec/README.md](vcodec/README.md)）：隔离 32 位 Bionic `vpud`（`/opt/rmx-vcu` + [rmx-vpud](sdboot/debian_src/sbin/rmx-vpud) + `librmx_vpud_props.so` 关 UFO）+ `librmx_v4l2_ion.so`（MMAP↔ION DMABUF、MM21 16×32 解块、`H265`↔`HEVC` 映射），实测 1080p H.264 4.50×（CPU -64%）/ HEVC 5.34×（CPU -83%）硬解、720p H.264 3.53× / HEVC 5.83× 硬编，支持 `ffmpeg` 与 `mpv`。 |
 | **电源与电池** | **电量 / 电压 / 电流 / 充电状态** | ✅ | 内核 `oplus_charger.std_psy=1` 标准 Linux µV/µA/µAh ABI，`upower` 与 Phosh 顶栏准确显示电量、充放电状态（PD 3.0 15W 正常）。 |
 | | **低电量保护 / 安全关机重启** | ✅ | [rmx-lowbatt-guard](sdboot/debian_src/sbin/rmx-lowbatt-guard)（未充电 ≤3% 连续 30s 自动 `sync && poweroff` 防损 SD 卡 ext4）+ `elogind` (`CanPowerOff=yes`, `CanReboot=yes`)。 |
-| | **深度休眠 (`mem` / S3)** | ⏸️ | 暂搁置；当前息屏为 DSI/背光关闭浅待机（已释放 `cmdq_pm_lock`），尚未推进整机 S3 深度挂起。 |
+| | **深度休眠 (`mem` / MTK SPM)** | ✅ | **零内核补丁实机验收通过**（2026-12-20）：MT6853 经 `s2idle` + MTK LPM/SPM 实现真硬件休眠（`freezer`/`devices`/`platform` 全部 0 报错、`rtcwake` 与 `loginctl suspend` 均实测进入 `[SPM] Suspended`）；支持 **RTC (`mt6359-rtc`) 与实体电源键 (`pwrkey` IRQ 319/320) 双路唤醒**，SD 卡（`msdc1`）、Wi-Fi（NetworkManager 自动停启）、桌面与 `vpud` 均正常恢复。[50-rmx-sleep](sdboot/debian_src/lib/elogind/system-sleep/50-rmx-sleep) 在挂起前先经 Phosh DPMS 熄屏并 `sync`，已消除解锁下半屏闪烁与 DRM `pending event` 报错；[rmx-usb-mode](sdboot/debian_src/sbin/rmx-usb-mode) 在 OTG Host 模式下自动持有 `elogind` `block` 级防休眠锁。（待机功耗基线与 `26M_off_pct` 深度优化持续推进中。） |
 | **无线与连接** | **Wi-Fi (2.4G / 5G 80MHz)** | ✅ | `wmt-init` + 16 个 CONSYS 固件 + 内置 `gen4m` + `NetworkManager` + `wpa_supplicant`；5 GHz 80 MHz 链路协商速率 390 Mbps（非 iperf 吞吐）、IPv4/IPv6 双栈、开机自启、图形配网、脱离 USB 无线 SSH。 |
 | | **蓝牙 5.2 (BR/EDR + BLE + A2DP)** | ✅ | [rmx-bt-bridge](sdboot/debian_src/sbin/rmx-bt-bridge)（`/dev/stpbt` ↔ `/dev/vhci`）+ BlueZ 5.66（[main.conf](sdboot/debian_src/etc/bluetooth/main.conf)）+ [rmx-rfkill-daemon](sdboot/debian_src/sbin/rmx-rfkill-daemon)；Phosh/设置开关、扫描配对与蓝牙音箱 A2DP 播放均实测通过。 |
 | | **USB RNDIS 网卡 / CDC-ACM 串口** | ✅ | 开机自动拉起 USB RNDIS（`192.168.42.2`）与 SSHD、`/dev/ttyGS0` 串口；Wi-Fi 路由优先级（metric 600）高于 RNDIS（metric 1000），共存不冲突。 |
 | | **飞行模式开关** | 🟡 | [rmx-rfkill-daemon](sdboot/debian_src/sbin/rmx-rfkill-daemon) 已联动 Wi-Fi 与蓝牙开关；未接入蜂窝基带。 |
 | | **4G/5G 蜂窝网络 / 通话 / 短信** | ⬜ | MTK 5G Modem（`ccci`/`md1`）依赖闭源 Android RIL/NVRAM，未接入 `ModemManager`。 |
-| | **USB OTG 主机模式** | ⬜ | 当前固定为 USB Gadget 从设备（RNDIS + ACM），未适配角色切换。 |
+| | **USB OTG 主机模式** | ✅ | **零内核补丁实机验收通过**（2026-12-20）：`init` 自动挂载 `configfs`，[rmx-usb-mode](sdboot/debian_src/sbin/rmx-usb-mode) + Phosh [rmx-usb-mode-gui](sdboot/debian_src/usr/local/bin/rmx-usb-mode-gui) 支持 Gadget ↔ OTG Host (5V Boost + xHCI) ↔ 仅充电切换、60s 自动回退、10% 电量护栏及 OTG Host `elogind` 防休眠锁；实机确认 USB 声卡（`snd_usb_audio` + PipeWire）即插即用。 |
 | **音频** | **外放扬声器 (AW87339 PA)** | ✅ | ALSA UCM2（[mt6853-mt6359](sdboot/debian_src/usr/share/alsa/ucm2/conf.d/mt6853-mt6359/HiFi.conf)）+ PipeWire + WirePlumber + `pipewire-pulse` + `libcanberra-pulse` + `mpv`（`ao=pulse,pipewire,alsa`）；系统提示音、设置扬声器测试、本地 FLAC/MP3 播放与蓝牙热切换均正常。 |
 | | **内置麦克风录音** | ✅ | UCM2 `[In] Mic`（`hw:0,10` `UL1`）经 PipeWire 实测录音正常。 |
 | | **3.5mm 耳机孔 & 自动插拔切换** | ✅ | [rmx-jack-daemon](sdboot/debian_src/sbin/rmx-jack-daemon) 监听 `ACCDET` 3/4 段耳机（`SW_HEADPHONE_INSERT` / `SW_MICROPHONE_INSERT` / `SW_LINEOUT_INSERT`），插拔自动切换 PipeWire `Headphones` ↔ `Speaker` 路由。 |
@@ -65,6 +65,10 @@
 | [rmx-rfkill-daemon](sdboot/debian_src/sbin/rmx-rfkill-daemon) | Phosh 会话 / `rmx` | 提供 `org.gnome.SettingsDaemon.Rfkill`，联动 BlueZ 与 NetworkManager 蓝牙/飞行模式开关 |
 | [rmx-jack-daemon](sdboot/debian_src/sbin/rmx-jack-daemon) | Phosh 会话 / `rmx` | 监听 `ACCDET` 3/4 段耳机插拔事件并自动切换 PipeWire 音频输出路由 |
 | [rmx-torch](sdboot/debian_src/sbin/rmx-torch) | 按需 / `rmx` | 控制 `/dev/flashlight` 手电筒常亮/关闭（驻留持有 fd 防止内核 `release` 自动熄灭） |
+| [rmx-cpuinfo-bind](sdboot/debian_src/sbin/rmx-cpuinfo-bind) | `/init` / `root` | 绑定挂载增强版 `/proc/cpuinfo`（补充 `MediaTek Dimensity 720 (MT6853)`），修复设置页处理器显示 |
+| [rmx-vpud](sdboot/debian_src/sbin/rmx-vpud) | `/init` / `root` | 启动隔离 32 位 Bionic `vpud` 守护进程（注入 `librmx_vpud_props.so`），为 V4L2 M2M 硬解编提供 VCU 服务 |
+| [rmx-usb-mode](sdboot/debian_src/sbin/rmx-usb-mode) + [rmx-usb-mode-gui](sdboot/debian_src/usr/local/bin/rmx-usb-mode-gui) | 按需 / `root` (sudo) | USB Gadget ↔ OTG Host ↔ 仅充电切换、60s 自动回退保护与 OTG Host `elogind` 防休眠锁 |
+| [50-rmx-sleep](sdboot/debian_src/lib/elogind/system-sleep/50-rmx-sleep) | `elogind` 挂起前后 / `root` | 挂起前经 Phosh DPMS 熄屏释放 CRTC0 并 `sync`（消除解锁闪烁与 DRM `pending event` 报错），记录 `/var/log/rmx-sleep.log` |
 
 ---
 

@@ -1,0 +1,91 @@
+#!/bin/sh
+# RMX2111 (MT6853) elogind system-sleep hook.
+#
+# Called by elogind as:
+#   50-rmx-sleep pre|post suspend|hibernate|hybrid-sleep
+#
+# Responsibilities:
+#   - Pre-suspend:
+#       1. Sync filesystems before SPM sleep (rootfs sits on SD loop0).
+#       2. Ask Phosh to blank the display (PowerSaveMode=3) if currently ON so
+#          phoc cleanly releases CRTC0 before mtk_drm_sys_suspend runs. This
+#          prevents stale pending pageflip events ("new event while there is
+#          still a pending event") and post-wake unlock flicker, and lets a
+#          Power-key wake cleanly turn the display back ON instead of fighting
+#          an already-on screen state.
+#       3. Record sleep state & battery level in bounded /var/log/rmx-sleep.log.
+#   - Post-resume:
+#       1. Record resume timestamp & SPM sleep counter.
+set -u
+
+PHASE="${1:-}"
+ACTION="${2:-}"
+LOG_FILE="/var/log/rmx-sleep.log"
+MAX_LINES=200
+
+log_msg() {
+    _ts=$(date -Is 2>/dev/null || date)
+    mkdir -p /var/log 2>/dev/null || true
+    printf '%s [%s/%s] %s\n' "$_ts" "$PHASE" "$ACTION" "$*" >> "$LOG_FILE" 2>/dev/null || true
+    if [ -r "$LOG_FILE" ]; then
+        _n=$(wc -l < "$LOG_FILE" 2>/dev/null || echo 0)
+        if [ "$_n" -gt "$MAX_LINES" ] 2>/dev/null; then
+            tail -n 120 "$LOG_FILE" > "${LOG_FILE}.tmp" 2>/dev/null && mv -f "${LOG_FILE}.tmp" "$LOG_FILE" 2>/dev/null || true
+        fi
+    fi
+}
+
+blank_phosh_display() {
+    _pid=$(pidof phosh 2>/dev/null | awk '{print $1}' || true)
+    [ -n "$_pid" ] || return 0
+    [ -r "/proc/$_pid/environ" ] || return 0
+
+    _dbus=$(tr '\0' '\n' < "/proc/$_pid/environ" 2>/dev/null | grep '^DBUS_SESSION_BUS_ADDRESS=' | head -n 1 | cut -d= -f2- || true)
+    [ -n "$_dbus" ] || return 0
+    command -v gdbus >/dev/null 2>&1 || return 0
+    command -v setpriv >/dev/null 2>&1 || return 0
+
+    _cur=$(timeout -k 1 2 setpriv --reuid=1000 --regid=1000 --clear-groups \
+        env DBUS_SESSION_BUS_ADDRESS="$_dbus" \
+        gdbus call --session \
+            --dest org.gnome.Mutter.DisplayConfig \
+            --object-path /org/gnome/Mutter/DisplayConfig \
+            --method org.freedesktop.DBus.Properties.Get \
+            org.gnome.Mutter.DisplayConfig PowerSaveMode 2>/dev/null || true)
+
+    case "$_cur" in
+        *'(<0>,)'*)
+            timeout -k 1 2 setpriv --reuid=1000 --regid=1000 --clear-groups \
+                env DBUS_SESSION_BUS_ADDRESS="$_dbus" \
+                gdbus call --session \
+                    --dest org.gnome.Mutter.DisplayConfig \
+                    --object-path /org/gnome/Mutter/DisplayConfig \
+                    --method org.freedesktop.DBus.Properties.Set \
+                    org.gnome.Mutter.DisplayConfig PowerSaveMode '<int32 3>' >/dev/null 2>&1 || true
+            sleep 0.25
+            log_msg "phosh DPMS blanked (PowerSaveMode 0->3)"
+            ;;
+    esac
+}
+
+case "$PHASE" in
+    pre)
+        _batt=$(cat /sys/class/power_supply/battery/capacity 2>/dev/null || echo "?")
+        _otg=$(cat /sys/class/oplus_chg/usb/otg_switch 2>/dev/null || echo "?")
+        _spm=$(cat /proc/mtk_lpm/suspend/spm_sleep_count 2>/dev/null || echo "?")
+        if [ "$_otg" = "1" ]; then
+            log_msg "WARNING: suspending while otg_switch=1 (batt=${_batt}% spm=${_spm})"
+        else
+            log_msg "entering sleep (batt=${_batt}% otg=${_otg} spm=${_spm})"
+        fi
+        blank_phosh_display
+        sync
+        ;;
+    post)
+        _batt=$(cat /sys/class/power_supply/battery/capacity 2>/dev/null || echo "?")
+        _spm=$(cat /proc/mtk_lpm/suspend/spm_sleep_count 2>/dev/null || echo "?")
+        log_msg "resumed (batt=${_batt}% spm=${_spm})"
+        ;;
+esac
+
+exit 0
