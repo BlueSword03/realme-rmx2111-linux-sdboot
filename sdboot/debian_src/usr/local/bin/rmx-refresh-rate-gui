@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Touch-friendly Phosh GTK3 switcher for RMX2111 60 Hz / 90 Hz display refresh rate."""
+
+import subprocess
+import sys
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+from gi.repository import GLib, Gtk
+
+CLI = "/usr/local/bin/rmx-refresh-rate"
+
+
+def query_status():
+    res = subprocess.run([CLI, "status"], capture_output=True, text=True, timeout=6)
+    info = {}
+    for line in res.stdout.splitlines():
+        if ":" in line and not line.startswith("  "):
+            k, v = line.split(":", 1)
+            info[k.strip()] = v.strip()
+    return info
+
+
+class RefreshRateWindow(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="屏幕刷新率")
+        self.set_default_size(340, 280)
+        self.set_border_width(14)
+
+        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        self.add(vbox)
+
+        title = Gtk.Label()
+        title.set_markup("<big><b>屏幕刷新率 (DSI-1)</b></big>")
+        title.set_xalign(0)
+        vbox.pack_start(title, False, False, 0)
+
+        self.status_label = Gtk.Label(label="读取中…")
+        self.status_label.set_xalign(0)
+        self.status_label.set_line_wrap(True)
+        vbox.pack_start(self.status_label, False, False, 0)
+
+        self.btn_60 = Gtk.Button(label="60 Hz（标准 / 更省电）")
+        self.btn_60.set_size_request(-1, 52)
+        self.btn_60.connect("clicked", lambda _b: self.apply_rate("60"))
+        vbox.pack_start(self.btn_60, False, False, 0)
+
+        self.btn_90 = Gtk.Button(label="90 Hz（高刷流畅）")
+        self.btn_90.set_size_request(-1, 52)
+        self.btn_90.connect("clicked", lambda _b: self.apply_rate("90"))
+        vbox.pack_start(self.btn_90, False, False, 0)
+
+        self.msg_label = Gtk.Label(label="选择将自动保存，重启后保持生效。")
+        self.msg_label.set_xalign(0)
+        self.msg_label.set_line_wrap(True)
+        vbox.pack_start(self.msg_label, False, False, 4)
+
+        self.refresh()
+
+    def refresh(self):
+        try:
+            info = query_status()
+            cur = info.get("current_rate", "unknown")
+            saved = info.get("saved_rate", "60 Hz")
+            self.status_label.set_markup(
+                f"当前刷新率：<b>{GLib.markup_escape_text(cur)}</b>\n"
+                f"开机默认：{GLib.markup_escape_text(saved)}"
+            )
+        except Exception as exc:
+            self.status_label.set_text(f"读取状态失败：{exc}")
+
+    def apply_rate(self, rate):
+        self.btn_60.set_sensitive(False)
+        self.btn_90.set_sensitive(False)
+        self.msg_label.set_text(f"正在切换至 {rate} Hz…")
+
+        def _do():
+            res = subprocess.run([CLI, rate], capture_output=True, text=True, timeout=8)
+            if res.returncode == 0:
+                self.msg_label.set_text(f"已切换并保存为 {rate} Hz。")
+            else:
+                err = (res.stderr or res.stdout).strip() or f"exit {res.returncode}"
+                self.msg_label.set_text(f"切换失败：{err}")
+            self.refresh()
+            self.btn_60.set_sensitive(True)
+            self.btn_90.set_sensitive(True)
+            return False
+
+        GLib.idle_add(_do)
+
+
+def main():
+    win = RefreshRateWindow()
+    win.connect("destroy", Gtk.main_quit)
+    win.show_all()
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

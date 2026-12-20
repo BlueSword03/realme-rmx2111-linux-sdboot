@@ -1,0 +1,150 @@
+#!/bin/sh
+# RMX2111 (MT6853) DSI-1 Refresh Rate Manager (60 Hz <-> 90 Hz).
+#
+# Usage:
+#   rmx-refresh-rate [status|60|90|toggle|apply]
+set -u
+
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+OUTPUT="DSI-1"
+CONF_USER="/home/rmx/.config/rmx-refresh-rate"
+CONF_SYS="/etc/rmx-refresh-rate"
+
+run_wlr() {
+    if [ "$(id -u)" -eq 0 ]; then
+        timeout -k 2 5 setpriv --reuid=1000 --regid=1000 --clear-groups \
+            env XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}" \
+            wlr-randr "$@"
+    else
+        timeout -k 2 5 env XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/1000}" \
+            WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}" \
+            wlr-randr "$@"
+    fi
+}
+
+get_saved_rate() {
+    for f in "$CONF_USER" "$CONF_SYS"; do
+        if [ -r "$f" ]; then
+            _v=$(tr -dc '0-9' < "$f" 2>/dev/null || true)
+            if [ "$_v" = "60" ] || [ "$_v" = "90" ]; then
+                printf '%s\n' "$_v"
+                return 0
+            fi
+        fi
+    done
+    printf '60\n'
+}
+
+save_rate() {
+    _r="$1"
+    mkdir -p /home/rmx/.config 2>/dev/null || true
+    printf '%s\n' "$_r" > "$CONF_USER" 2>/dev/null || true
+    if [ "$(id -u)" -eq 0 ]; then
+        chown 1000:1000 "$CONF_USER" 2>/dev/null || true
+        printf '%s\n' "$_r" > "$CONF_SYS" 2>/dev/null || true
+    fi
+}
+
+# Extract DSI-1 modes block from wlr-randr
+get_dsi_block() {
+    run_wlr 2>/dev/null | awk -v out="$OUTPUT" '
+        $1 == out { in_blk = 1; print; next }
+        in_blk && /^[^ ]/ { exit }
+        in_blk { print }
+    '
+}
+
+find_mode_for_hz() {
+    _target="$1"
+    get_dsi_block | awk -v t="$_target" '
+        /px, [0-9]+\.[0-9]+ Hz/ {
+            mode = $1
+            hz = $3
+            split(hz, a, ".")
+            ihz = a[1] + 0
+            if (ihz >= t - 2 && ihz <= t + 2) {
+                printf "%s@%sHz\n", mode, hz
+                exit
+            }
+        }
+    '
+}
+
+get_current_hz() {
+    get_dsi_block | awk '
+        /\(current\)|, current\)/ {
+            hz = $3
+            split(hz, a, ".")
+            printf "%s (%s Hz)\n", a[1], hz
+            exit
+        }
+    '
+}
+
+do_status() {
+    _saved=$(get_saved_rate)
+    _blk=$(get_dsi_block)
+    _en=$(printf '%s\n' "$_blk" | awk '/Enabled:/ {print $2; exit}')
+    _cur=$(printf '%s\n' "$_blk" | awk '/current\)/ {printf "%s (%s Hz)\n", int($3), $3; exit}')
+    [ -z "$_cur" ] && _cur="unknown (display off)"
+    printf 'output         : %s (enabled=%s)\n' "$OUTPUT" "${_en:-unknown}"
+    printf 'current_rate   : %s\n' "$_cur"
+    printf 'saved_rate     : %s Hz\n' "$_saved"
+    printf 'available_modes:\n'
+    printf '%s\n' "$_blk" | awk '/px, [0-9]+\.[0-9]+ Hz/ {print "  " $0}'
+}
+
+do_set() {
+    _target="$1"
+    _persist="${2:-1}"
+    case "$_target" in
+        60|90) ;;
+        *)
+            echo "[refresh-rate] ERROR: unsupported rate '$_target' (use 60 or 90)" >&2
+            exit 2
+            ;;
+    esac
+
+    _mode=$(find_mode_for_hz "$_target")
+    if [ -z "$_mode" ]; then
+        echo "[refresh-rate] ERROR: could not find ${_target}Hz mode for $OUTPUT (is display on?)" >&2
+        exit 1
+    fi
+
+    run_wlr --output "$OUTPUT" --mode "$_mode" || {
+        echo "[refresh-rate] ERROR: wlr-randr failed to set $_mode" >&2
+        exit 1
+    }
+
+    [ "$_persist" -eq 1 ] && save_rate "$_target"
+    echo "[refresh-rate] $OUTPUT switched to $_mode (saved=${_target}Hz)"
+}
+
+case "${1:-status}" in
+    status)
+        do_status
+        ;;
+    60|90)
+        do_set "$1" 1
+        ;;
+    toggle)
+        _cur=$(get_dsi_block | awk '/current\)/ {print int($3); exit}')
+        if [ "${_cur:-60}" -ge 80 ] 2>/dev/null; then
+            do_set 60 1
+        else
+            do_set 90 1
+        fi
+        ;;
+    apply)
+        _saved=$(get_saved_rate)
+        # Only issue a mode switch on boot if user explicitly chose 90Hz
+        if [ "$_saved" = "90" ]; then
+            do_set 90 0
+        fi
+        ;;
+    *)
+        echo "usage: rmx-refresh-rate [status|60|90|toggle|apply]" >&2
+        exit 2
+        ;;
+esac

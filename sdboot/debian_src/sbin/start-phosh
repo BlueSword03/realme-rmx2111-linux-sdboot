@@ -464,6 +464,9 @@ sleep 0.4
 if [ -x /usr/bin/squeekboard ]; then
     squeekboard >/tmp/squeekboard.log 2>&1 &
 fi
+if [ -x /usr/local/bin/rmx-refresh-rate ]; then
+    (sleep 1; /usr/local/bin/rmx-refresh-rate apply >/dev/null 2>&1) &
+fi
 PHOSH_ARGS=""
 /usr/libexec/phosh --help 2>&1 | grep -q -- --unlocked && PHOSH_ARGS="--unlocked"
 exec /usr/libexec/phosh $PHOSH_ARGS >/tmp/phosh.log 2>&1

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Refresh Rate
+Name[zh_CN]=屏幕刷新率
+Comment=Switch display refresh rate between 60 Hz and 90 Hz
+Comment[zh_CN]=在 60 Hz 与 90 Hz 之间切换屏幕刷新率
+Exec=/usr/local/bin/rmx-refresh-rate-gui
+Icon=rmx-refresh-rate
+Terminal=false
+Categories=Settings;HardwareSettings;System;
+Keywords=refresh;rate;hz;90hz;60hz;display;screen;刷新率;高刷;
+X-Purism-FormFactor=Workstation;Mobile;

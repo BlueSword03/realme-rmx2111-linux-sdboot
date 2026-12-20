@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <rect x="4" y="4" width="56" height="56" rx="14" fill="#1c71d8"/>
+  <rect x="13" y="12" width="38" height="40" rx="5" fill="none" stroke="#ffffff" stroke-width="3"/>
+  <text x="32" y="34" text-anchor="middle" font-family="sans-serif" font-weight="700" font-size="16" fill="#ffffff">90</text>
+  <text x="32" y="46" text-anchor="middle" font-family="sans-serif" font-weight="600" font-size="10" fill="#cce4ff">Hz</text>
+</svg>
