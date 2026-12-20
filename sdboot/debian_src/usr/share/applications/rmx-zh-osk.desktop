@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Chinese Keyboard
+Name[zh_CN]=中文键盘
+Comment=Toggle touchscreen Smart Pinyin Chinese on-screen keyboard
+Comment[zh_CN]=呼出/隐藏触屏中文智能拼音键盘（支持任意应用输入中文）
+Exec=/usr/local/bin/rmx-zh-osk toggle
+Icon=rmx-zh-osk
+Terminal=false
+Categories=Utility;Accessibility;System;
+Keywords=chinese;pinyin;keyboard;osk;ime;输入法;中文;拼音;键盘;
+X-Purism-FormFactor=Workstation;Mobile;

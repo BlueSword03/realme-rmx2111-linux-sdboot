@@ -1,0 +1,456 @@
+#!/usr/bin/env python3
+"""RMX2111 Native Wayland Touchscreen Chinese Pinyin On-Screen Keyboard.
+
+Built directly on:
+  - GtkLayerShell (bottom-anchored OVERLAY surface, KeyboardMode.NONE so it
+    NEVER steals focus from Firefox, Terminal, Settings, GTK/Qt/XWayland apps)
+  - libpinyin.so.15 (full 50 MB Smart Pinyin bigram engine already installed)
+  - wtype (zwp_virtual_keyboard_v1 universal Unicode text & key injection)
+
+Usage:
+  rmx-zh-osk          Toggle keyboard visibility (single-instance)
+  rmx-zh-osk show     Ensure keyboard is shown
+  rmx-zh-osk hide     Hide/close running keyboard
+  rmx-zh-osk --test   Self-test libpinyin + GtkLayerShell and exit
+"""
+import ctypes
+import os
+import signal
+import subprocess
+import sys
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("GtkLayerShell", "0.1")
+from gi.repository import Gdk, GLib, Gtk, GtkLayerShell
+
+PID_FILE = Path(os.environ.get("XDG_RUNTIME_DIR", "/run/user/1000")) / "rmx-zh-osk.pid"
+LIBPINYIN_DATA = b"/usr/lib/aarch64-linux-gnu/libpinyin/data"
+USER_DIR = Path.home() / ".local" / "share" / "rmx-zh-osk" / "libpinyin"
+
+CSS = b"""
+window.osk-win {
+    background-color: #1e1f24;
+    border-top: 1px solid #353840;
+}
+.cand-bar {
+    background-color: #25272e;
+    border-bottom: 1px solid #353840;
+    padding: 3px 4px;
+}
+.preedit-lbl {
+    color: #78aeed;
+    font-size: 13px;
+    font-weight: bold;
+    padding: 0 6px;
+}
+button.cand-btn {
+    background: #2f323b;
+    color: #f0f2f5;
+    border: 1px solid #3d414d;
+    border-radius: 6px;
+    padding: 2px 8px;
+    font-size: 14px;
+    min-height: 30px;
+}
+button.cand-btn:active {
+    background: #3584e4;
+    color: #ffffff;
+}
+button.key-btn {
+    background: #333640;
+    color: #f4f6f9;
+    border: 1px solid #444854;
+    border-radius: 6px;
+    font-size: 15px;
+    font-weight: 500;
+    min-height: 40px;
+    min-width: 22px;
+    padding: 0;
+}
+button.key-btn:active {
+    background: #3584e4;
+    color: #ffffff;
+}
+button.key-mod {
+    background: #282a32;
+    color: #d0d4dc;
+    font-size: 13px;
+}
+button.key-accent {
+    background: #1c71d8;
+    color: #ffffff;
+    border-color: #3584e4;
+}
+"""
+
+
+class PinyinEngine:
+    def __init__(self):
+        USER_DIR.mkdir(parents=True, exist_ok=True)
+        self.lib = ctypes.CDLL("libpinyin.so.15")
+        self.lib.pinyin_init.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+        self.lib.pinyin_init.restype = ctypes.c_void_p
+        self.lib.pinyin_alloc_instance.argtypes = [ctypes.c_void_p]
+        self.lib.pinyin_alloc_instance.restype = ctypes.c_void_p
+        self.lib.pinyin_parse_more_full_pinyins.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        self.lib.pinyin_parse_more_full_pinyins.restype = ctypes.c_size_t
+        self.lib.pinyin_guess_sentence.argtypes = [ctypes.c_void_p]
+        self.lib.pinyin_guess_sentence.restype = ctypes.c_bool
+        self.lib.pinyin_guess_candidates.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+        self.lib.pinyin_guess_candidates.restype = ctypes.c_bool
+        self.lib.pinyin_get_n_candidate.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint)]
+        self.lib.pinyin_get_n_candidate.restype = ctypes.c_bool
+        self.lib.pinyin_get_candidate.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)]
+        self.lib.pinyin_get_candidate.restype = ctypes.c_bool
+        self.lib.pinyin_get_candidate_string.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_char_p),
+        ]
+        self.lib.pinyin_get_candidate_string.restype = ctypes.c_bool
+        self.lib.pinyin_choose_candidate.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
+        self.lib.pinyin_choose_candidate.restype = ctypes.c_int
+        self.lib.pinyin_reset.argtypes = [ctypes.c_void_p]
+        self.lib.pinyin_save.argtypes = [ctypes.c_void_p]
+
+        self.ctx = self.lib.pinyin_init(LIBPINYIN_DATA, str(USER_DIR).encode("utf-8"))
+        self.inst = self.lib.pinyin_alloc_instance(self.ctx)
+
+    def query(self, py: str, limit: int = 36):
+        if not py:
+            return []
+        self.lib.pinyin_reset(self.inst)
+        self.lib.pinyin_parse_more_full_pinyins(self.inst, py.encode("ascii", "ignore"))
+        self.lib.pinyin_guess_sentence(self.inst)
+        self.lib.pinyin_guess_candidates(self.inst, 0, 0)
+        n = ctypes.c_uint(0)
+        self.lib.pinyin_get_n_candidate(self.inst, ctypes.byref(n))
+        res = []
+        seen = set()
+        for i in range(min(n.value, limit)):
+            c = ctypes.c_void_p()
+            s = ctypes.c_char_p()
+            if self.lib.pinyin_get_candidate(self.inst, i, ctypes.byref(c)) and self.lib.pinyin_get_candidate_string(
+                self.inst, c, ctypes.byref(s)
+            ):
+                txt = s.value.decode("utf-8", "ignore")
+                if txt and txt not in seen:
+                    seen.add(txt)
+                    res.append((i, txt))
+        return res
+
+    def learn(self, idx: int):
+        c = ctypes.c_void_p()
+        if self.lib.pinyin_get_candidate(self.inst, idx, ctypes.byref(c)):
+            self.lib.pinyin_choose_candidate(self.inst, 0, c)
+
+
+def wtype_text(text: str):
+    if not text:
+        return
+    subprocess.Popen(["wtype", "--", text], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def wtype_key(keysym: str):
+    subprocess.Popen(["wtype", "-k", keysym], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+ALPHA_ROWS = [
+    list("qwertyuiop"),
+    list("asdfghjkl"),
+    ["SHIFT"] + list("zxcvbnm") + ["BKSP"],
+]
+
+SYM_ROWS_ZH = [
+    list("1234567890"),
+    ["，", "。", "？", "！", "、", "：", "；", "“", "”", "…"],
+    ["（", "）", "《", "》", "—", "-", "/", "@", ".", "BKSP"],
+]
+
+SYM_ROWS_EN = [
+    list("1234567890"),
+    list("-/:;()$&@\""),
+    list(".,?!'_+#=") + ["BKSP"],
+]
+
+
+class ChineseOSK(Gtk.Window):
+    def __init__(self):
+        super().__init__(type=Gtk.WindowType.TOPLEVEL)
+        self.get_style_context().add_class("osk-win")
+        self.set_decorated(False)
+        self.set_resizable(False)
+        self.set_accept_focus(False)
+
+        GtkLayerShell.init_for_window(self)
+        GtkLayerShell.set_namespace(self, "rmx-zh-osk")
+        GtkLayerShell.set_layer(self, GtkLayerShell.Layer.OVERLAY)
+        GtkLayerShell.set_anchor(self, GtkLayerShell.Edge.BOTTOM, True)
+        GtkLayerShell.set_anchor(self, GtkLayerShell.Edge.LEFT, True)
+        GtkLayerShell.set_anchor(self, GtkLayerShell.Edge.RIGHT, True)
+        GtkLayerShell.set_keyboard_mode(self, GtkLayerShell.KeyboardMode.NONE)
+        GtkLayerShell.auto_exclusive_zone_enable(self)
+
+        self.engine = PinyinEngine()
+        self.zh_mode = True
+        self.sym_mode = False
+        self.shift = False
+        self.preedit = ""
+        self.cands = []
+        self.page = 0
+        self.page_size = 5
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        root.set_border_width(4)
+        self.add(root)
+
+        # Row 0: Preedit + Candidates + Paging + Close
+        cand_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        cand_bar.get_style_context().add_class("cand-bar")
+        root.pack_start(cand_bar, False, False, 0)
+
+        self.preedit_lbl = Gtk.Label(label="拼音")
+        self.preedit_lbl.get_style_context().add_class("preedit-lbl")
+        self.preedit_lbl.set_xalign(0)
+        cand_bar.pack_start(self.preedit_lbl, False, False, 0)
+
+        self.cand_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        cand_bar.pack_start(self.cand_box, True, True, 0)
+
+        self.btn_prev = self._mk_btn("◀", "cand-btn", lambda _b: self.turn_page(-1))
+        self.btn_next = self._mk_btn("▶", "cand-btn", lambda _b: self.turn_page(1))
+        btn_close = self._mk_btn("✕", "cand-btn", lambda _b: Gtk.main_quit())
+        cand_bar.pack_end(btn_close, False, False, 0)
+        cand_bar.pack_end(self.btn_next, False, False, 0)
+        cand_bar.pack_end(self.btn_prev, False, False, 0)
+
+        # Dynamic key grid container
+        self.keys_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        root.pack_start(self.keys_box, True, True, 0)
+
+        # Bottom control row: 123 | 中/En | ， | Space | 。 | Enter
+        bot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        root.pack_start(bot, False, False, 0)
+
+        self.btn_sym = self._mk_btn("123", "key-btn key-mod", self.on_toggle_sym)
+        self.btn_lang = self._mk_btn("中/En", "key-btn key-accent", self.on_toggle_lang)
+        self.btn_comma = self._mk_btn("，", "key-btn key-mod", lambda _b: self.commit_punct("，", ","))
+        self.btn_space = self._mk_btn("空格 / 选词", "key-btn", self.on_space)
+        self.btn_period = self._mk_btn("。", "key-btn key-mod", lambda _b: self.commit_punct("。", "."))
+        self.btn_enter = self._mk_btn("回车", "key-btn key-accent", self.on_enter)
+
+        bot.pack_start(self.btn_sym, False, False, 0)
+        bot.pack_start(self.btn_lang, False, False, 0)
+        bot.pack_start(self.btn_comma, False, False, 0)
+        bot.pack_start(self.btn_space, True, True, 0)
+        bot.pack_start(self.btn_period, False, False, 0)
+        bot.pack_start(self.btn_enter, False, False, 0)
+
+        self.rebuild_keys()
+        self.refresh_candidates()
+
+    def _mk_btn(self, label, classes, cb):
+        btn = Gtk.Button(label=label)
+        btn.set_can_focus(False)
+        sc = btn.get_style_context()
+        for c in classes.split():
+            sc.add_class(c)
+        btn.connect("clicked", cb)
+        return btn
+
+    def rebuild_keys(self):
+        for child in self.keys_box.get_children():
+            self.keys_box.remove(child)
+        if self.sym_mode:
+            rows = SYM_ROWS_ZH if self.zh_mode else SYM_ROWS_EN
+        else:
+            rows = ALPHA_ROWS
+
+        for row in rows:
+            hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+            hbox.set_homogeneous(True)
+            for k in row:
+                if k == "SHIFT":
+                    lbl = "⇧" if not self.shift else "⇪"
+                    btn = self._mk_btn(lbl, "key-btn key-mod", self.on_shift)
+                elif k == "BKSP":
+                    btn = self._mk_btn("⌫", "key-btn key-mod", self.on_bksp)
+                else:
+                    disp = k.upper() if (not self.sym_mode and not self.zh_mode and self.shift) else k
+                    btn = self._mk_btn(disp, "key-btn", lambda _b, ch=disp: self.on_char(ch))
+                hbox.pack_start(btn, True, True, 0)
+            self.keys_box.pack_start(hbox, True, True, 0)
+        self.keys_box.show_all()
+
+        self.btn_sym.set_label("ABC" if self.sym_mode else "123")
+        self.btn_lang.set_label("中" if self.zh_mode else "En")
+        self.btn_comma.set_label("，" if self.zh_mode else ",")
+        self.btn_period.set_label("。" if self.zh_mode else ".")
+        self.btn_space.set_label("空格 / 选词" if self.zh_mode else "Space")
+
+    def refresh_candidates(self):
+        for child in self.cand_box.get_children():
+            self.cand_box.remove(child)
+        if self.preedit:
+            self.preedit_lbl.set_text(self.preedit)
+            self.cands = self.engine.query(self.preedit)
+            start = self.page * self.page_size
+            slice_c = self.cands[start : start + self.page_size]
+            for idx, txt in slice_c:
+                b = self._mk_btn(txt, "cand-btn", lambda _b, i=idx, t=txt: self.pick_candidate(i, t))
+                self.cand_box.pack_start(b, True, True, 0)
+            self.btn_prev.set_sensitive(self.page > 0)
+            self.btn_next.set_sensitive(start + self.page_size < len(self.cands))
+        else:
+            self.preedit_lbl.set_text("拼音" if self.zh_mode else "EN")
+            self.cands = []
+            self.page = 0
+            self.btn_prev.set_sensitive(False)
+            self.btn_next.set_sensitive(False)
+        self.cand_box.show_all()
+
+    def turn_page(self, delta: int):
+        new_p = self.page + delta
+        if new_p >= 0 and new_p * self.page_size < len(self.cands):
+            self.page = new_p
+            self.refresh_candidates()
+
+    def pick_candidate(self, idx: int, txt: str):
+        self.engine.learn(idx)
+        wtype_text(txt)
+        self.preedit = ""
+        self.page = 0
+        self.refresh_candidates()
+
+    def on_char(self, ch: str):
+        if self.zh_mode and not self.sym_mode and ch.isascii() and ch.isalpha():
+            self.preedit += ch.lower()
+            self.page = 0
+            self.refresh_candidates()
+        else:
+            if self.preedit:
+                self.commit_first_or_raw()
+            wtype_text(ch)
+            if self.shift and not self.sym_mode:
+                self.shift = False
+                self.rebuild_keys()
+
+    def commit_first_or_raw(self):
+        if self.cands:
+            self.pick_candidate(self.cands[0][0], self.cands[0][1])
+        elif self.preedit:
+            wtype_text(self.preedit)
+            self.preedit = ""
+            self.refresh_candidates()
+
+    def on_bksp(self, _btn):
+        if self.preedit:
+            self.preedit = self.preedit[:-1]
+            self.page = 0
+            self.refresh_candidates()
+        else:
+            wtype_key("BackSpace")
+
+    def on_space(self, _btn):
+        if self.preedit:
+            self.commit_first_or_raw()
+        else:
+            wtype_text(" ")
+
+    def on_enter(self, _btn):
+        if self.preedit:
+            wtype_text(self.preedit)
+            self.preedit = ""
+            self.page = 0
+            self.refresh_candidates()
+        else:
+            wtype_key("Return")
+
+    def commit_punct(self, zh_p: str, en_p: str):
+        if self.preedit:
+            self.commit_first_or_raw()
+        wtype_text(zh_p if self.zh_mode else en_p)
+
+    def on_shift(self, _btn):
+        if self.zh_mode:
+            # In Chinese mode, Shift toggles quick English
+            self.on_toggle_lang(_btn)
+            return
+        self.shift = not self.shift
+        self.rebuild_keys()
+
+    def on_toggle_sym(self, _btn):
+        if self.preedit:
+            self.commit_first_or_raw()
+        self.sym_mode = not self.sym_mode
+        self.rebuild_keys()
+
+    def on_toggle_lang(self, _btn):
+        if self.preedit:
+            wtype_text(self.preedit)
+            self.preedit = ""
+        self.zh_mode = not self.zh_mode
+        self.shift = False
+        self.rebuild_keys()
+        self.refresh_candidates()
+
+
+def running_pid():
+    if not PID_FILE.exists():
+        return None
+    try:
+        pid = int(PID_FILE.read_text().strip())
+        os.kill(pid, 0)
+        return pid
+    except (ValueError, OSError):
+        return None
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "toggle"
+
+    if cmd == "--test":
+        eng = PinyinEngine()
+        res = [t for _, t in eng.query("zhongwen", 4)]
+        print(f"GtkLayerShell.is_supported={GtkLayerShell.is_supported()} libpinyin(zhongwen)={res}")
+        return 0
+
+    pid = running_pid()
+    if cmd == "hide":
+        if pid:
+            os.kill(pid, signal.SIGTERM)
+        return 0
+    if cmd == "toggle" and pid:
+        os.kill(pid, signal.SIGTERM)
+        return 0
+    if cmd == "show" and pid:
+        return 0
+
+    provider = Gtk.CssProvider()
+    provider.load_from_data(CSS)
+    Gtk.StyleContext.add_provider_for_screen(
+        Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+    )
+
+    PID_FILE.write_text(f"{os.getpid()}\n")
+    win = ChineseOSK()
+    win.connect("destroy", Gtk.main_quit)
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, Gtk.main_quit)
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, Gtk.main_quit)
+    win.show_all()
+    try:
+        Gtk.main()
+    finally:
+        try:
+            PID_FILE.unlink()
+        except OSError:
+            pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
