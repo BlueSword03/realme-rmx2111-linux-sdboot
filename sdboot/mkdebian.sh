@@ -211,10 +211,25 @@ overlay() {
         install -m 0644 "$DSRC/usr/share/dbus-1/system-services/org.freedesktop.locale1.service" \
             "$RFS/usr/share/dbus-1/system-services/org.freedesktop.locale1.service"
     fi
-    # Passwordless sudo for the one root helper that restarts the Phosh session.
-    if [[ -f "$DSRC/etc/sudoers.d/90-rmx-session" ]]; then
+    # Passwordless restricted sudo rules (session restart, USB mode switch, etc.).
+    if [[ -d "$DSRC/etc/sudoers.d" ]]; then
         mkdir -p "$RFS/etc/sudoers.d"
-        install -m 0440 "$DSRC/etc/sudoers.d/90-rmx-session" "$RFS/etc/sudoers.d/90-rmx-session"
+        for f in "$DSRC"/etc/sudoers.d/*; do
+            [[ -f "$f" ]] && install -m 0440 "$f" "$RFS/etc/sudoers.d/$(basename "$f")"
+        done
+    fi
+    if [[ -d "$DSRC/usr/local/bin" ]]; then
+        mkdir -p "$RFS/usr/local/bin"
+        for f in "$DSRC"/usr/local/bin/*; do
+            [[ -f "$f" ]] && install -m 0755 "$f" "$RFS/usr/local/bin/$(basename "$f")"
+        done
+    fi
+    if [[ -d "$DSRC/usr/share/icons" ]]; then
+        while IFS= read -r -d '' ic; do
+            local rel="${ic#"$DSRC"/}"
+            mkdir -p "$RFS/$(dirname "$rel")"
+            install -m 0644 "$ic" "$RFS/$rel"
+        done < <(find "$DSRC/usr/share/icons" -type f -print0)
     fi
     if [[ -f "$DSRC/etc/bluetooth/main.conf" ]]; then
         mkdir -p "$RFS/etc/bluetooth"
