@@ -1,0 +1,359 @@
+#!/bin/sh
+# RMX2111 (MT6853) USB Dual-Role Mode Manager (Peripheral Gadget <-> OTG Host).
+#
+# Controls the existing MT6853 MTU3 + MT6360 TCPC + OPlus OTG switch chain:
+#   - configfs gadget : /sys/kernel/config/usb_gadget/g1 (acm.usb0 + rndis.usb0)
+#   - UDC             : musb-hdrc (11201000.mtu3_0)
+#   - OTG switch      : /sys/class/oplus_chg/usb/otg_switch (0=SNK, 1=DRP)
+#   - OTG status      : /sys/class/oplus_chg/usb/otg_online
+#
+# Safety guarantees:
+#   - Never deletes the g1 configfs tree; only unbinds/rebinds g1/UDC.
+#   - Before switching to Host (DRP), arms a detached local rollback timer
+#     (default 60s) so an unconfirmed Host switch automatically reverts to
+#     RNDIS+ACM gadget mode instead of leaving the phone unreachable over USB.
+#   - Enforces a minimum battery threshold (10%) before enabling VBUS 5V Boost.
+#
+# Usage:
+#   rmx-usb-mode status
+#   rmx-usb-mode gadget
+#   rmx-usb-mode host [--timeout <sec>] [--force]
+#   rmx-usb-mode confirm
+#   rmx-usb-mode off
+#   rmx-usb-mode recover
+set -u
+
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+CONFIGFS_DIR="/sys/kernel/config"
+GADGET_DIR="$CONFIGFS_DIR/usb_gadget/g1"
+UDC_NAME="musb-hdrc"
+OTG_SWITCH="/sys/class/oplus_chg/usb/otg_switch"
+OTG_ONLINE="/sys/class/oplus_chg/usb/otg_online"
+TYPEC_PORT="/sys/class/typec/port0"
+EXTCON_STATE="/sys/class/extcon/extcon0/state"
+BATT_CAP="/sys/class/power_supply/battery/capacity"
+
+RUN_DIR="/run/rmx-usb-mode"
+ROLLBACK_PID="$RUN_DIR/rollback.pid"
+ROLLBACK_DEADLINE="$RUN_DIR/rollback.deadline"
+MODE_STATE="$RUN_DIR/requested_mode"
+LOG_FILE="/var/log/rmx-usb-mode.log"
+
+DEFAULT_TIMEOUT=60
+MIN_BATT_PCT=10
+
+log() {
+    _ts=$(date -Is 2>/dev/null || date)
+    printf '[usb-mode] %s\n' "$*"
+    mkdir -p /var/log 2>/dev/null || true
+    printf '%s %s\n' "$_ts" "$*" >> "$LOG_FILE" 2>/dev/null || true
+}
+
+read_file_one() {
+    [ -r "$1" ] && tr -d '\r\n' < "$1" 2>/dev/null || printf '%s' "${2:-unknown}"
+}
+
+ensure_root() {
+    if [ "$(id -u)" -ne 0 ]; then
+        echo "[usb-mode] ERROR: must run as root" >&2
+        exit 1
+    fi
+}
+
+ensure_configfs() {
+    mkdir -p "$CONFIGFS_DIR" 2>/dev/null || true
+    if ! grep -q " $CONFIGFS_DIR configfs " /proc/mounts 2>/dev/null; then
+        mount -t configfs none "$CONFIGFS_DIR" 2>/dev/null || {
+            echo "[usb-mode] ERROR: failed to mount configfs at $CONFIGFS_DIR" >&2
+            return 1
+        }
+    fi
+    return 0
+}
+
+find_udc() {
+    if [ -d "/sys/class/udc/$UDC_NAME" ]; then
+        printf '%s\n' "$UDC_NAME"
+        return 0
+    fi
+    for d in /sys/class/udc/*; do
+        [ -d "$d" ] && { basename "$d"; return 0; }
+    done
+    return 1
+}
+
+rollback_cancel() {
+    if [ -r "$ROLLBACK_PID" ]; then
+        _pid=$(tr -dc '0-9' < "$ROLLBACK_PID" 2>/dev/null || true)
+        if [ -n "$_pid" ] && [ "$_pid" != "$$" ] && kill -0 "$_pid" 2>/dev/null; then
+            kill -TERM "$_pid" 2>/dev/null || true
+            sleep 0.1
+            kill -KILL "$_pid" 2>/dev/null || true
+        fi
+    fi
+    rm -f "$ROLLBACK_PID" "$ROLLBACK_DEADLINE" 2>/dev/null || true
+}
+
+rollback_remaining() {
+    if [ ! -r "$ROLLBACK_PID" ] || [ ! -r "$ROLLBACK_DEADLINE" ]; then
+        printf 'inactive\n'
+        return 0
+    fi
+    _pid=$(tr -dc '0-9' < "$ROLLBACK_PID" 2>/dev/null || true)
+    if [ -z "$_pid" ] || ! kill -0 "$_pid" 2>/dev/null; then
+        printf 'inactive\n'
+        return 0
+    fi
+    _dl=$(tr -dc '0-9' < "$ROLLBACK_DEADLINE" 2>/dev/null || echo 0)
+    _now=$(date +%s 2>/dev/null || echo 0)
+    _rem=$((_dl - _now))
+    [ "$_rem" -lt 0 ] && _rem=0
+    printf '%ss (pid=%s)\n' "$_rem" "$_pid"
+}
+
+restore_rndis_net() {
+    _ipbin=$(command -v ip 2>/dev/null || echo '/bin/busybox ip')
+    _i=0
+    while [ "$_i" -lt 15 ]; do
+        for _if in rndis0 usb0; do
+            if [ -e "/sys/class/net/$_if" ]; then
+                $_ipbin link set "$_if" up 2>/dev/null || true
+                if ! $_ipbin -4 addr show dev "$_if" 2>/dev/null | grep -q '192\.168\.42\.2/'; then
+                    $_ipbin addr add 192.168.42.2/24 dev "$_if" 2>/dev/null || true
+                fi
+                $_ipbin route replace default via 192.168.42.1 dev "$_if" metric 1000 2>/dev/null || true
+                return 0
+            fi
+        done
+        sleep 0.2
+        _i=$((_i + 1))
+    done
+    return 1
+}
+
+do_gadget() {
+    ensure_root
+    ensure_configfs || exit 1
+    mkdir -p "$RUN_DIR" 2>/dev/null || true
+    rollback_cancel
+
+    if [ -w "$OTG_SWITCH" ]; then
+        printf '0\n' > "$OTG_SWITCH" 2>/dev/null || true
+    fi
+    sleep 0.3
+
+    _udc=$(find_udc || true)
+    if [ -z "$_udc" ]; then
+        log "ERROR: no UDC found under /sys/class/udc"
+        exit 1
+    fi
+    if [ ! -w "$GADGET_DIR/UDC" ]; then
+        log "ERROR: gadget UDC control not found at $GADGET_DIR/UDC"
+        exit 1
+    fi
+
+    _cur=$(read_file_one "$GADGET_DIR/UDC" "")
+    if [ "$_cur" != "$_udc" ]; then
+        # Clear first if bound to something else
+        [ -n "$_cur" ] && { printf '\n' > "$GADGET_DIR/UDC" 2>/dev/null || true; sleep 0.2; }
+        printf '%s\n' "$_udc" > "$GADGET_DIR/UDC" 2>/dev/null || {
+            log "ERROR: failed to bind $_udc to $GADGET_DIR/UDC"
+            exit 1
+        }
+    fi
+
+    restore_rndis_net || true
+    printf 'gadget\n' > "$MODE_STATE" 2>/dev/null || true
+    log "mode=gadget (otg_switch=0, UDC=$_udc bound, RNDIS 192.168.42.2 restored)"
+}
+
+do_off() {
+    ensure_root
+    ensure_configfs || exit 1
+    mkdir -p "$RUN_DIR" 2>/dev/null || true
+    rollback_cancel
+
+    if [ -w "$GADGET_DIR/UDC" ]; then
+        printf '\n' > "$GADGET_DIR/UDC" 2>/dev/null || true
+    fi
+    if [ -w "$OTG_SWITCH" ]; then
+        printf '0\n' > "$OTG_SWITCH" 2>/dev/null || true
+    fi
+    printf 'off\n' > "$MODE_STATE" 2>/dev/null || true
+    log "mode=off (g1 unbound, otg_switch=0; charging unaffected)"
+}
+
+run_rollback_worker() {
+    _sec="$1"
+    mkdir -p "$RUN_DIR" 2>/dev/null || true
+    _now=$(date +%s 2>/dev/null || echo 0)
+    _dl=$((_now + _sec))
+    printf '%s\n' "$$" > "$ROLLBACK_PID" 2>/dev/null || true
+    printf '%s\n' "$_dl" > "$ROLLBACK_DEADLINE" 2>/dev/null || true
+
+    _elapsed=0
+    while [ "$_elapsed" -lt "$_sec" ]; do
+        # Exit quietly if cancelled or replaced
+        [ -r "$ROLLBACK_PID" ] || exit 0
+        _curpid=$(tr -dc '0-9' < "$ROLLBACK_PID" 2>/dev/null || true)
+        [ "$_curpid" = "$$" ] || exit 0
+        sleep 1
+        _elapsed=$((_elapsed + 1))
+    done
+
+    log "rollback timeout (${_sec}s) expired without confirm -> recovering gadget mode"
+    rm -f "$ROLLBACK_PID" "$ROLLBACK_DEADLINE" 2>/dev/null || true
+    do_gadget
+    exit 0
+}
+
+do_host() {
+    ensure_root
+    ensure_configfs || exit 1
+    mkdir -p "$RUN_DIR" 2>/dev/null || true
+
+    _timeout="$DEFAULT_TIMEOUT"
+    _force=0
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --timeout)
+                shift
+                _timeout="${1:-$DEFAULT_TIMEOUT}"
+                ;;
+            --no-rollback)
+                _timeout=0
+                ;;
+            --force)
+                _force=1
+                ;;
+            *)
+                echo "[usb-mode] unknown option: $1" >&2
+                exit 2
+                ;;
+        esac
+        shift || true
+    done
+
+    if [ ! -w "$OTG_SWITCH" ]; then
+        log "ERROR: OTG switch node not writable: $OTG_SWITCH"
+        exit 1
+    fi
+
+    # Battery safety check before allowing 5V VBUS boost
+    if [ -r "$BATT_CAP" ]; then
+        _cap=$(tr -dc '0-9' < "$BATT_CAP" 2>/dev/null || echo 100)
+        if [ -n "$_cap" ] && [ "$_cap" -lt "$MIN_BATT_PCT" ] && [ "$_force" -eq 0 ]; then
+            log "ERROR: battery ${_cap}% < ${MIN_BATT_PCT}%; refusing OTG Host (pass --force to override)"
+            exit 1
+        fi
+    fi
+
+    # Warn if no Wi-Fi recovery IP is up
+    _wifi_ip=$(ip -4 -o addr show dev wlan0 2>/dev/null | awk '{print $4}' | head -n 1 || true)
+    if [ -z "$_wifi_ip" ]; then
+        echo "[usb-mode] WARNING: wlan0 has no IPv4 address; USB RNDIS SSH will drop during Host mode!"
+    fi
+
+    rollback_cancel
+    if [ "$_timeout" -gt 0 ] 2>/dev/null; then
+        setsid /sbin/rmx-usb-mode __rollback "$_timeout" >/dev/null 2>&1 </dev/null &
+        sleep 0.2
+    fi
+
+    # Unbind gadget cleanly before enabling DRP
+    if [ -w "$GADGET_DIR/UDC" ]; then
+        printf '\n' > "$GADGET_DIR/UDC" 2>/dev/null || true
+    fi
+    sleep 0.2
+
+    printf '1\n' > "$OTG_SWITCH" 2>/dev/null || {
+        log "ERROR: failed to write 1 to $OTG_SWITCH -> recovering gadget"
+        do_gadget
+        exit 1
+    }
+
+    printf 'host\n' > "$MODE_STATE" 2>/dev/null || true
+    log "mode=host/drp-wait (g1 unbound, otg_switch=1, rollback=${_timeout}s)"
+    echo "[usb-mode] OTG Host (DRP) enabled. Unplug PC USB cable and attach OTG device."
+    if [ "$_timeout" -gt 0 ] 2>/dev/null; then
+        echo "[usb-mode] Auto-rollback to gadget in ${_timeout}s unless you run: rmx-usb-mode confirm"
+    fi
+}
+
+do_confirm() {
+    ensure_root
+    if [ ! -r "$ROLLBACK_PID" ]; then
+        echo "[usb-mode] no active rollback timer to confirm"
+        exit 0
+    fi
+    rollback_cancel
+    log "host mode confirmed (auto-rollback timer disarmed)"
+}
+
+do_status() {
+    _cfg_mounted="no"
+    grep -q " $CONFIGFS_DIR configfs " /proc/mounts 2>/dev/null && _cfg_mounted="yes"
+    _g1_exists="no"
+    _g1_udc="unavailable"
+    if [ -r "$GADGET_DIR/UDC" ]; then
+        _g1_exists="yes"
+        _g1_udc=$(read_file_one "$GADGET_DIR/UDC" "<unbound>")
+        [ -z "$_g1_udc" ] && _g1_udc="<unbound>"
+    fi
+    _udc=$(find_udc || echo "none")
+    _udc_state=$(read_file_one "/sys/class/udc/$_udc/state" "unknown")
+    _udc_func=$(read_file_one "/sys/class/udc/$_udc/function" "none")
+    _otg_sw=$(read_file_one "$OTG_SWITCH" "missing")
+    _otg_on=$(read_file_one "$OTG_ONLINE" "missing")
+    _data_role=$(read_file_one "$TYPEC_PORT/data_role" "unknown")
+    _power_role=$(read_file_one "$TYPEC_PORT/power_role" "unknown")
+    _extcon=$(tr '\n' ' ' < "$EXTCON_STATE" 2>/dev/null | sed 's/[[:space:]]*$//' || echo "unknown")
+    _rndis_ip=$(ip -4 -o addr show dev rndis0 2>/dev/null | awk '{print $4}' | head -n 1 || true)
+    [ -z "$_rndis_ip" ] && _rndis_ip=$(ip -4 -o addr show dev usb0 2>/dev/null | awk '{print $4}' | head -n 1 || true)
+    _wifi_ip=$(ip -4 -o addr show dev wlan0 2>/dev/null | awk '{print $4}' | head -n 1 || true)
+    _batt=$(read_file_one "$BATT_CAP" "unknown")
+    _req=$(read_file_one "$MODE_STATE" "gadget (boot default)")
+
+    cat <<EOF
+requested_mode   : $_req
+configfs_mounted : $_cfg_mounted ($CONFIGFS_DIR)
+gadget_g1        : $_g1_exists (UDC=$_g1_udc)
+udc              : $_udc (state=$_udc_state, function=$_udc_func)
+otg_switch       : $_otg_sw (0=SNK, 1=DRP)
+otg_online       : $_otg_on
+typec_data_role  : $_data_role
+typec_power_role : $_power_role
+extcon           : $_extcon
+rndis_ipv4       : ${_rndis_ip:-none}
+wifi_ipv4        : ${_wifi_ip:-none}
+battery_pct      : ${_batt}%
+rollback_timer   : $(rollback_remaining)
+EOF
+}
+
+case "${1:-status}" in
+    __rollback)
+        run_rollback_worker "${2:-$DEFAULT_TIMEOUT}"
+        ;;
+    status)
+        do_status
+        ;;
+    gadget|recover)
+        do_gadget
+        ;;
+    host|otg)
+        shift
+        do_host "$@"
+        ;;
+    confirm)
+        do_confirm
+        ;;
+    off)
+        do_off
+        ;;
+    *)
+        echo "usage: rmx-usb-mode <status|gadget|host [--timeout SEC] [--force]|confirm|off|recover>" >&2
+        exit 2
+        ;;
+esac
