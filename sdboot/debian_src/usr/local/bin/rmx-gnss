@@ -1,0 +1,390 @@
+#!/usr/bin/env python3
+"""RMX2111 (MT6853) Multi-Constellation GNSS (GPS + BeiDou + GLONASS + Galileo) bridge & CLI.
+
+Bridges the isolated 64-bit Bionic MTK mnld (/opt/rmx-gnss) abstract UNIX sockets
+(\0mtk_hal2mnl <-> \0mtk_mnl2hal) to standard NMEA 0183 outputs:
+  - PTY device symlink : /dev/rmx-gnss  (ready for gpsd / geoclue / cat)
+  - Status JSON        : /run/rmx-gnss/status.json
+  - Live NMEA log      : /run/rmx-gnss/last.nmea
+
+Hardware power discipline: GNSS RF/DSP is only powered ON while the bridge is
+running; `rmx-gnss stop` cleanly issues HAL2MNL_GPS_STOP so mnld suspends the
+CONSYS GPS engine before exiting (0 mA idle drain).
+
+Usage:
+  sudo rmx-gnss start             Start background GNSS bridge (/dev/rmx-gnss)
+  sudo rmx-gnss stop              Stop GNSS bridge and power down GPS hardware
+  rmx-gnss status                 Show running state, fix, satellites, and last NMEA
+  sudo rmx-gnss monitor [SEC]     Run foreground NMEA/satellite monitor (default 15s)
+"""
+import argparse
+import json
+import os
+import pty
+import re
+import select
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import termios
+import time
+from pathlib import Path
+
+GNSS_ROOT = Path("/opt/rmx-gnss")
+MNLD_BIN = GNSS_ROOT / "vendor" / "bin" / "mnld"
+LIB_DIR = GNSS_ROOT / "lib64"
+PROPS_SO = LIB_DIR / "librmx_mnld_props.so"
+
+RUN_DIR = Path("/run/rmx-gnss")
+PID_FILE = RUN_DIR / "bridge.pid"
+STATUS_FILE = RUN_DIR / "status.json"
+LAST_NMEA = RUN_DIR / "last.nmea"
+PTY_LINK = Path("/dev/rmx-gnss")
+
+MNL2HAL = b"\0mtk_mnl2hal".ljust(108, b"\0")
+HAL2MNL = b"\0mtk_hal2mnl".ljust(108, b"\0")
+
+NMEA_RE = re.compile(r"\$[A-Z]{2}[A-Z0-9,.\-+]*\*[0-9A-Fa-f]{2}")
+
+HAL2MNL_GPS_INIT = 101
+HAL2MNL_GPS_START = 102
+HAL2MNL_GPS_STOP = 103
+HAL2MNL_GPS_CLEANUP = 104
+
+MNL2HAL_NMEA = 104
+MNL2HAL_SV = 103
+MNL2HAL_LOCATION = 101
+MNL2HAL_STATUS = 102
+
+
+def verify_nmea_checksum(sentence: str) -> bool:
+    if not sentence.startswith("$") or "*" not in sentence:
+        return False
+    body, csum = sentence[1:].rsplit("*", 1)
+    calc = 0
+    for ch in body.encode("ascii", "ignore"):
+        calc ^= ch
+    try:
+        return calc == int(csum[:2], 16)
+    except ValueError:
+        return False
+
+
+def ensure_runtime():
+    if not MNLD_BIN.exists():
+        raise SystemExit(
+            f"ERROR: {MNLD_BIN} not found. Extract /opt/rmx-gnss first via gnss/extract-gnss.py."
+        )
+    Path("/system/bin").mkdir(parents=True, exist_ok=True)
+    Path("/vendor/etc").mkdir(parents=True, exist_ok=True)
+    Path("/data/vendor/gps").mkdir(parents=True, exist_ok=True)
+    Path("/data/vendor/log/gps").mkdir(parents=True, exist_ok=True)
+    linker = Path("/system/bin/linker64")
+    target = GNSS_ROOT / "system" / "bin" / "linker64"
+    if target.exists() and (not linker.exists() or linker.resolve() != target.resolve()):
+        if linker.is_symlink() or linker.exists():
+            linker.unlink()
+        linker.symlink_to(target)
+    cfg = Path("/vendor/etc/MNL_Config.xml")
+    cfg_src = GNSS_ROOT / "vendor" / "etc" / "MNL_Config.xml"
+    if cfg_src.exists() and not cfg.exists():
+        cfg.symlink_to(cfg_src)
+
+
+def send_hal(cmd: int, payload: bytes = b"") -> bool:
+    cli = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    try:
+        cli.sendto(struct.pack("<ii", 1, cmd) + payload, HAL2MNL)
+        return True
+    except OSError:
+        return False
+    finally:
+        cli.close()
+
+
+def parse_nmea_into_state(sentence: str, state: dict):
+    parts = sentence.split("*")[0].split(",")
+    tag = parts[0]
+    if tag.endswith("GGA") and len(parts) >= 10:
+        state["utc_time"] = parts[1]
+        fix_q = int(parts[6]) if parts[6].isdigit() else 0
+        state["fix_quality"] = fix_q
+        state["sats_used"] = int(parts[7]) if parts[7].isdigit() else 0
+        if fix_q > 0 and parts[2] and parts[4]:
+            lat_raw, lat_ns, lon_raw, lon_ew = parts[2], parts[3], parts[4], parts[5]
+            try:
+                lat = int(lat_raw[:2]) + float(lat_raw[2:]) / 60.0
+                if lat_ns == "S":
+                    lat = -lat
+                lon = int(lon_raw[:3]) + float(lon_raw[3:]) / 60.0
+                if lon_ew == "W":
+                    lon = -lon
+                state["lat"] = round(lat, 6)
+                state["lon"] = round(lon, 6)
+                state["alt_m"] = float(parts[9]) if parts[9] else None
+            except ValueError:
+                pass
+    elif tag.endswith("GSV") and len(parts) >= 4:
+        constellation = tag[1:3]
+        if parts[3].isdigit():
+            state.setdefault("sats_in_view", {})[constellation] = int(parts[3])
+    elif tag.endswith("RMC") and len(parts) >= 10:
+        state["rmc_status"] = parts[2]
+        state["utc_date"] = parts[9]
+
+
+def run_bridge(duration: float = 0.0, print_live: bool = False):
+    ensure_runtime()
+    RUN_DIR.mkdir(parents=True, exist_ok=True)
+
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    srv.bind(MNL2HAL)
+    srv.setblocking(False)
+
+    master_fd, slave_fd = pty.openpty()
+    attrs = termios.tcgetattr(slave_fd)
+    attrs[3] &= ~(termios.ECHO | termios.ICANON)
+    termios.tcsetattr(slave_fd, termios.TCSANOW, attrs)
+    slave_name = os.ttyname(slave_fd)
+    os.chmod(slave_name, 0o660)
+    if PTY_LINK.is_symlink() or PTY_LINK.exists():
+        PTY_LINK.unlink()
+    PTY_LINK.symlink_to(slave_name)
+
+    env = os.environ.copy()
+    env["LD_LIBRARY_PATH"] = str(LIB_DIR)
+    if PROPS_SO.exists():
+        env["LD_PRELOAD"] = str(PROPS_SO)
+
+    proc = subprocess.Popen(
+        [str(MNLD_BIN)],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+    stopping = False
+
+    def handle_sig(_signum, _frame):
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGTERM, handle_sig)
+    signal.signal(signal.SIGINT, handle_sig)
+
+    PID_FILE.write_text(f"{os.getpid()}\n")
+
+    state = {
+        "running": True,
+        "bridge_pid": os.getpid(),
+        "mnld_pid": proc.pid,
+        "pty": str(PTY_LINK),
+        "pty_target": slave_name,
+        "started_at": int(time.time()),
+        "nmea_count": 0,
+        "sv_reports": 0,
+        "fix_quality": 0,
+        "sats_used": 0,
+        "sats_in_view": {},
+        "lat": None,
+        "lon": None,
+        "alt_m": None,
+        "last_sentences": [],
+    }
+
+    try:
+        # Wait briefly for mnld to bind mtk_hal2mnl
+        time.sleep(1.2)
+        send_hal(HAL2MNL_GPS_INIT)
+        time.sleep(0.3)
+        send_hal(HAL2MNL_GPS_START)
+
+        t_end = (time.monotonic() + duration) if duration > 0 else 0.0
+        last_flush = 0.0
+        recent = []
+
+        while not stopping:
+            if t_end and time.monotonic() >= t_end:
+                break
+            if proc.poll() is not None:
+                break
+            r, _, _ = select.select([srv], [], [], 0.25)
+            if r:
+                try:
+                    data = srv.recv(32768)
+                except BlockingIOError:
+                    continue
+                if len(data) < 8:
+                    continue
+                _ver, cmd = struct.unpack_from("<ii", data, 0)
+                if cmd == MNL2HAL_NMEA and len(data) >= 20:
+                    raw = data[16:].decode("ascii", "ignore")
+                    for m in NMEA_RE.finditer(raw):
+                        s = m.group(0)
+                        if not verify_nmea_checksum(s):
+                            continue
+                        state["nmea_count"] += 1
+                        parse_nmea_into_state(s, state)
+                        recent.append(s)
+                        if len(recent) > 12:
+                            recent = recent[-12:]
+                        # Feed standard NMEA line to PTY (non-blocking best effort)
+                        try:
+                            os.write(master_fd, (s + "\r\n").encode("ascii"))
+                        except OSError:
+                            pass
+                        if print_live:
+                            print(s, flush=True)
+                elif cmd == MNL2HAL_SV:
+                    state["sv_reports"] += 1
+
+            now = time.monotonic()
+            if now - last_flush >= 1.0:
+                state["updated_at"] = int(time.time())
+                state["last_sentences"] = recent[-8:]
+                STATUS_FILE.write_text(json.dumps(state, indent=2) + "\n")
+                if recent:
+                    LAST_NMEA.write_text("\n".join(recent) + "\n")
+                last_flush = now
+    finally:
+        send_hal(HAL2MNL_GPS_STOP)
+        time.sleep(0.3)
+        send_hal(HAL2MNL_GPS_CLEANUP)
+        time.sleep(0.2)
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        try:
+            srv.close()
+        except OSError:
+            pass
+        for fd in (master_fd, slave_fd):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if PTY_LINK.is_symlink():
+            try:
+                PTY_LINK.unlink()
+            except OSError:
+                pass
+        if PID_FILE.exists():
+            try:
+                PID_FILE.unlink()
+            except OSError:
+                pass
+        state["running"] = False
+        state["updated_at"] = int(time.time())
+        try:
+            STATUS_FILE.write_text(json.dumps(state, indent=2) + "\n")
+        except OSError:
+            pass
+
+
+def read_running_pid():
+    if not PID_FILE.exists():
+        return None
+    try:
+        pid = int(PID_FILE.read_text().strip())
+        os.kill(pid, 0)
+        return pid
+    except (ValueError, OSError):
+        return None
+
+
+def cmd_start():
+    if os.geteuid() != 0:
+        raise SystemExit("ERROR: must run as root")
+    pid = read_running_pid()
+    if pid:
+        print(f"[gnss] already running (pid={pid}, pty={PTY_LINK})")
+        return
+    ensure_runtime()
+    subprocess.Popen(
+        [sys.executable, __file__, "__daemon"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    for _ in range(30):
+        time.sleep(0.15)
+        pid = read_running_pid()
+        if pid and PTY_LINK.exists():
+            print(f"[gnss] started (pid={pid}, pty={PTY_LINK})")
+            return
+    raise SystemExit("[gnss] ERROR: bridge failed to start within 4.5s")
+
+
+def cmd_stop():
+    if os.geteuid() != 0:
+        raise SystemExit("ERROR: must run as root")
+    pid = read_running_pid()
+    if not pid:
+        subprocess.run(["pkill", "-x", "mnld"], stderr=subprocess.DEVNULL)
+        print("[gnss] not running")
+        return
+    os.kill(pid, signal.SIGTERM)
+    for _ in range(30):
+        time.sleep(0.15)
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            print("[gnss] stopped (GPS hardware powered down)")
+            return
+    os.kill(pid, signal.SIGKILL)
+    subprocess.run(["pkill", "-x", "mnld"], stderr=subprocess.DEVNULL)
+    print("[gnss] force stopped")
+
+
+def cmd_status():
+    pid = read_running_pid()
+    print(f"running          : {'yes (pid=' + str(pid) + ')' if pid else 'no'}")
+    print(f"runtime_installed: {'yes' if MNLD_BIN.exists() else 'no'} ({GNSS_ROOT})")
+    print(f"pty_device       : {PTY_LINK if PTY_LINK.exists() else 'inactive'}")
+    if STATUS_FILE.exists():
+        try:
+            st = json.loads(STATUS_FILE.read_text())
+            print(f"nmea_sentences   : {st.get('nmea_count', 0)}")
+            print(f"sv_reports       : {st.get('sv_reports', 0)}")
+            print(f"fix_quality      : {st.get('fix_quality', 0)} (sats_used={st.get('sats_used', 0)})")
+            print(f"sats_in_view     : {st.get('sats_in_view', {})}")
+            print(f"position         : lat={st.get('lat')} lon={st.get('lon')} alt_m={st.get('alt_m')}")
+            last = st.get("last_sentences") or []
+            if last:
+                print("last_nmea:")
+                for s in last[-4:]:
+                    print(f"  {s}")
+        except Exception as exc:
+            print(f"status_read_err  : {exc}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="RMX2111 MT6853 GNSS (GPS/BeiDou/GLONASS/Galileo) controller")
+    ap.add_argument("cmd", nargs="?", default="status", choices=["start", "stop", "status", "monitor", "__daemon"])
+    ap.add_argument("seconds", nargs="?", type=float, default=15.0, help="Monitor duration in seconds")
+    args = ap.parse_args()
+
+    if args.cmd == "__daemon":
+        run_bridge(duration=0.0, print_live=False)
+    elif args.cmd == "start":
+        cmd_start()
+    elif args.cmd == "stop":
+        cmd_stop()
+    elif args.cmd == "status":
+        cmd_status()
+    elif args.cmd == "monitor":
+        if os.geteuid() != 0:
+            raise SystemExit("ERROR: must run as root")
+        if read_running_pid():
+            raise SystemExit("ERROR: bridge already running; run `rmx-gnss stop` first or `cat /dev/rmx-gnss`")
+        run_bridge(duration=args.seconds, print_live=True)
+
+
+if __name__ == "__main__":
+    main()

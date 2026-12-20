@@ -60,8 +60,11 @@ boot-switch/android/gradle/app/build/
 boot-switch/android/gradle/build/
 boot-switch/android/gradle/local.properties
 
-# ---- GPU / VCodec shim 构建产物与提取包（源码入库，.so/.o/闭源提取包不入库）----
+# ---- GPU / VCodec / GNSS shim 构建产物与提取包（源码入库，.so/.o/闭源提取包不入库）----
 gpu/zink_sync_shim/*.so
 vcodec/**/*.so
 vcodec/**/*.o
 vcodec/rmx-vcu.tar.gz
+gnss/**/*.so
+gnss/**/*.o
+gnss/rmx-gnss*.tar.gz
