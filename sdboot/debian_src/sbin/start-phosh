@@ -314,35 +314,32 @@ if [ ! -x /usr/bin/phoc ] || [ ! -x /usr/libexec/phosh ]; then
     exit 1
 fi
 
-stop_phosh
-sleep 0.5
+if pidof phoc phosh squeekboard >/dev/null 2>&1; then
+    stop_phosh
+    sleep 0.3
+fi
 
-[ -x /sbin/fix-touch-abs ] && /sbin/fix-touch-abs || true
-[ -x /sbin/rmx-cpuinfo-bind ] && /sbin/rmx-cpuinfo-bind || true
+[ -x /sbin/fix-touch-abs ] && [ ! -f /tmp/fix-touch-abs.log ] && /sbin/fix-touch-abs || true
+if [ -x /sbin/rmx-cpuinfo-bind ] && ! grep -q ' /proc/cpuinfo ' /proc/mounts 2>/dev/null; then
+    /sbin/rmx-cpuinfo-bind || true
+fi
 pidof systemd-udevd >/dev/null 2>&1 || {
     [ -x /lib/systemd/systemd-udevd ] && /lib/systemd/systemd-udevd --daemon >/tmp/udevd.log 2>&1 || true
-    udevadm trigger --type=subsystems --action=add 2>/dev/null || true
-    udevadm trigger --type=devices    --action=add 2>/dev/null || true
-    udevadm settle --timeout=5 2>/dev/null || true
+    udevadm trigger --type=devices --action=add \
+        --subsystem-match=input --subsystem-match=drm --subsystem-match=sound \
+        --subsystem-match=backlight --subsystem-match=power_supply --subsystem-match=misc 2>/dev/null || true
+    udevadm settle --timeout=2 2>/dev/null || true
 }
 
 mkdir -p /run/dbus
 [ -S /run/dbus/system_bus_socket ] || dbus-daemon --system --fork 2>/dev/null || true
 
-# Start our minimal org.freedesktop.locale1 provider (systemd-localed is not
-# installed on this image).  gnome-control-center's Region & Language panel
-# needs it for the "Login Language / Formats" rows and to persist the system
-# locale into /etc/default/locale.
+# Start system D-Bus helper daemons in parallel without serial sleeps.
 if [ -x /sbin/rmx-localed ] && ! pgrep -f '/sbin/rmx-localed' >/dev/null 2>&1; then
     python3 /sbin/rmx-localed >/tmp/rmx-localed.log 2>&1 &
-    sleep 0.2
 fi
-# accounts-daemon owns /var/lib/AccountsService/users/*.Language and is what
-# gnome-control-center actually calls for the per-user language.  It is
-# D-Bus activatable, but start it eagerly so the panel's first read is warm.
 if [ -x /usr/libexec/accounts-daemon ] && ! pidof accounts-daemon >/dev/null 2>&1; then
     /usr/libexec/accounts-daemon >/tmp/accounts-daemon.log 2>&1 &
-    sleep 0.2
 fi
 
 # Start elogind (provides org.freedesktop.login1 + PolKit session without systemd)
@@ -353,7 +350,6 @@ if [ -x /lib/elogind/elogind ]; then
     fi
     if ! pidof elogind-daemon >/dev/null 2>&1; then
         /lib/elogind/elogind --daemon >/tmp/elogind.log 2>&1 || true
-        sleep 0.3
     fi
 fi
 
@@ -365,20 +361,16 @@ for bl in /sys/class/backlight/lcd-backlight/brightness /sys/class/leds/lcd-back
     fi
 done
 
-# Start UPower daemon (non-systemd) for Phosh top-bar battery & power info
+# Start UPower & SensorProxy daemons in parallel
 if [ -x /usr/libexec/upowerd ] && ! pidof upowerd >/dev/null 2>&1; then
     /usr/libexec/upowerd >/tmp/upowerd.log 2>&1 &
-    sleep 0.3
 fi
-
-# Start SensorProxy daemon (net.hadess.SensorProxy via MTK /dev/hf_manager) for auto-rotation
 if [ -x /sbin/rmx-sensor-proxy ] && [ -c /dev/hf_manager ] && ! pgrep -f '/sbin/rmx-sensor-proxy' >/dev/null 2>&1; then
     /sbin/rmx-sensor-proxy >/tmp/rmx-sensor-proxy.log 2>&1 &
-    sleep 0.2
 fi
 
 # Start low-battery safety guard (<=3% Discharging -> sync + poweroff)
-if [ -x /sbin/rmx-lowbatt-guard ]; then
+if [ -x /sbin/rmx-lowbatt-guard ] && ! pgrep -f '/sbin/rmx-lowbatt-guard' >/dev/null 2>&1; then
     /sbin/rmx-lowbatt-guard >/dev/null 2>&1 &
 fi
 
@@ -388,9 +380,20 @@ if ! id rmx >/dev/null 2>&1; then
         echo "rmx:rmx2111" | chpasswd
     fi
 fi
-for g in video input render tty audio sudo bluetooth; do
-    getent group "$g" >/dev/null && usermod -aG "$g" rmx
+# Fast group check: avoid 7 serial usermod calls (each fsyncs /etc/group on SD) when already configured.
+_cur_groups=" $(id -nG rmx 2>/dev/null || true) "
+_missing_groups=""
+for g in video input render tty audio sudo bluetooth kvm; do
+    case "$_cur_groups" in
+        *" $g "*) continue ;;
+    esac
+    if getent group "$g" >/dev/null 2>&1; then
+        _missing_groups="${_missing_groups:+$_missing_groups,}$g"
+    fi
 done
+if [ -n "$_missing_groups" ]; then
+    usermod -aG "$_missing_groups" rmx 2>/dev/null || true
+fi
 UID_RMX=$(id -u rmx)
 
 mkdir -p "/run/user/$UID_RMX" /home/rmx/.config/phosh /home/rmx/.config/gtk-3.0 /home/rmx/.config/gtk-4.0 /tmp/.X11-unix
@@ -431,22 +434,25 @@ dbus-update-activation-environment \
     WAYLAND_DISPLAY DISPLAY GDK_BACKEND QT_QPA_PLATFORM GSK_RENDERER \
     XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_RUNTIME_DIR LANG LANGUAGE 2>/dev/null || true
 
-gsettings set org.gnome.desktop.input-sources sources "[('xkb', 'us')]" 2>/dev/null || true
-gsettings set org.gnome.desktop.a11y.applications screen-keyboard-enabled true 2>/dev/null || true
-gsettings set org.gnome.desktop.interface enable-animations false 2>/dev/null || true
-gsettings set org.gnome.desktop.session idle-delay 0 2>/dev/null || true
-gsettings set org.gnome.desktop.screensaver idle-activation-enabled false 2>/dev/null || true
-gsettings set org.gnome.desktop.screensaver lock-enabled false 2>/dev/null || true
-gsettings set org.gnome.settings-daemon.plugins.power idle-dim false 2>/dev/null || true
-gsettings set org.gnome.settings-daemon.plugins.power sleep-inactive-ac-type 'nothing' 2>/dev/null || true
-gsettings set org.gnome.settings-daemon.plugins.power sleep-inactive-battery-type 'nothing' 2>/dev/null || true
+(
+    gsettings set org.gnome.desktop.input-sources sources "[('xkb', 'us')]" 2>/dev/null || true
+    gsettings set org.gnome.desktop.a11y.applications screen-keyboard-enabled true 2>/dev/null || true
+    gsettings set org.gnome.desktop.interface enable-animations false 2>/dev/null || true
+    gsettings set org.gnome.desktop.session idle-delay 0 2>/dev/null || true
+    gsettings set org.gnome.desktop.screensaver idle-activation-enabled false 2>/dev/null || true
+    gsettings set org.gnome.desktop.screensaver lock-enabled false 2>/dev/null || true
+    gsettings set org.gnome.settings-daemon.plugins.power idle-dim false 2>/dev/null || true
+    gsettings set org.gnome.settings-daemon.plugins.power sleep-inactive-ac-type 'nothing' 2>/dev/null || true
+    gsettings set org.gnome.settings-daemon.plugins.power sleep-inactive-battery-type 'nothing' 2>/dev/null || true
+) &
 
 if [ -x /usr/bin/pipewire ]; then
-    /usr/bin/pipewire >/tmp/pipewire.log 2>&1 &
-    sleep 0.3
-    [ -x /usr/bin/wireplumber ] && /usr/bin/wireplumber >/tmp/wireplumber.log 2>&1 &
-    [ -x /usr/bin/pipewire-pulse ] && /usr/bin/pipewire-pulse >/tmp/pipewire-pulse.log 2>&1 &
-    sleep 0.4
+    (
+        /usr/bin/pipewire >/tmp/pipewire.log 2>&1 &
+        sleep 0.25
+        [ -x /usr/bin/wireplumber ] && /usr/bin/wireplumber >/tmp/wireplumber.log 2>&1 &
+        [ -x /usr/bin/pipewire-pulse ] && /usr/bin/pipewire-pulse >/tmp/pipewire-pulse.log 2>&1 &
+    ) &
 fi
 if [ -x /sbin/rmx-brightness-daemon ]; then
     /sbin/rmx-brightness-daemon >/tmp/rmx-brightness.log 2>&1 &
@@ -460,7 +466,6 @@ fi
 if [ -x /sbin/rmx-jack-daemon ]; then
     /sbin/rmx-jack-daemon >/tmp/rmx-jack.log 2>&1 &
 fi
-sleep 0.4
 if [ -x /usr/bin/squeekboard ]; then
     squeekboard >/tmp/squeekboard.log 2>&1 &
 fi
@@ -473,16 +478,24 @@ exec /usr/libexec/phosh $PHOSH_ARGS >/tmp/phosh.log 2>&1
 RUNEOF
 
 chmod 755 /home/rmx/.config/phosh/run-phosh.sh
-chown -R rmx:rmx "/run/user/$UID_RMX" /home/rmx/.config
+chown rmx:rmx "/run/user/$UID_RMX" /home/rmx/.config /home/rmx/.config/phosh \
+    /home/rmx/.config/phosh/phoc.ini /home/rmx/.config/phosh/run-phosh.sh \
+    /home/rmx/.config/gtk-3.0 /home/rmx/.config/gtk-3.0/settings.ini \
+    /home/rmx/.config/gtk-4.0 /home/rmx/.config/gtk-4.0/settings.ini 2>/dev/null || true
 rm -f /tmp/phoc.log /tmp/phosh.log /tmp/squeekboard.log
 
 printf '\033[9;0]\033[14;0]' >/dev/tty1 2>/dev/null || true
 
-pkill -x seatd 2>/dev/null || true
-sleep 0.2
-rm -f /run/seatd.sock
-/usr/sbin/seatd -g video >/tmp/seatd.log 2>&1 &
-sleep 0.3
+if ! pidof seatd >/dev/null 2>&1 || [ ! -S /run/seatd.sock ]; then
+    pkill -x seatd 2>/dev/null || true
+    rm -f /run/seatd.sock
+    /usr/sbin/seatd -g video >/tmp/seatd.log 2>&1 &
+    _si=0
+    while [ "$_si" -lt 20 ] && [ ! -S /run/seatd.sock ]; do
+        sleep 0.05
+        _si=$((_si + 1))
+    done
+fi
 
 # Pre-flight for the render node: gles2/GBM cannot work without it.
 have_render_node() {

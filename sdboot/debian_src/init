@@ -97,12 +97,20 @@ fi
 [ -x /sbin/fix-touch-abs ] && /sbin/fix-touch-abs >/tmp/fix-touch-abs.log 2>&1 || true
 [ -x /sbin/rmx-cpuinfo-bind ] && /sbin/rmx-cpuinfo-bind >/tmp/rmx-cpuinfo-bind.log 2>&1 || true
 # Standalone udevd populates /run/udev/data/* so libinput (Xorg & Wayland) discovers touch/input devices.
+# Trigger display/input/audio/power subsystems synchronously first (fast ~0.3s) and let remaining
+# subsystems settle in the background so desktop bringup starts several seconds earlier.
 if [ -x /lib/systemd/systemd-udevd ] && ! has_proc systemd-udevd; then
     /lib/systemd/systemd-udevd --daemon >/tmp/udevd.log 2>&1 || true
     if [ -x /usr/bin/udevadm ] || [ -x /bin/udevadm ]; then
-        udevadm trigger --type=subsystems --action=add 2>/dev/null || true
-        udevadm trigger --type=devices    --action=add 2>/dev/null || true
-        udevadm settle --timeout=5 2>/dev/null || true
+        udevadm trigger --type=devices --action=add \
+            --subsystem-match=input --subsystem-match=drm --subsystem-match=sound \
+            --subsystem-match=backlight --subsystem-match=power_supply --subsystem-match=misc 2>/dev/null || true
+        udevadm settle --timeout=2 2>/dev/null || true
+        (
+            udevadm trigger --type=subsystems --action=add 2>/dev/null || true
+            udevadm trigger --type=devices    --action=add 2>/dev/null || true
+            udevadm settle --timeout=5 2>/dev/null || true
+        ) >/dev/null 2>&1 &
     fi
     echo "[debian-init] systemd-udevd started"
 fi
@@ -120,8 +128,8 @@ fi
 
 if [ -x /usr/sbin/NetworkManager ] && ! has_proc NetworkManager; then
     mkdir -p /run/NetworkManager
-    /usr/sbin/NetworkManager --pid-file=/run/NetworkManager/NetworkManager.pid >/tmp/NetworkManager.log 2>&1 || true
-    echo "[debian-init] NetworkManager started"
+    /usr/sbin/NetworkManager --pid-file=/run/NetworkManager/NetworkManager.pid >/tmp/NetworkManager.log 2>&1 &
+    echo "[debian-init] NetworkManager launched"
 fi
 
 if [ -x /sbin/wifi-up ] && [ -c /dev/wmtdetect ]; then
@@ -162,7 +170,6 @@ fi
 
 if [ -x /lib/elogind/elogind ] && ! has_proc elogind-daemon; then
     /lib/elogind/elogind --daemon >/tmp/elogind.log 2>&1 || true
-    sleep 0.3
     echo "[debian-init] elogind started"
 fi
 
