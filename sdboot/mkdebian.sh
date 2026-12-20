@@ -259,7 +259,7 @@ overlay() {
     [[ -f "$REPO/gfx/x11-kms-bridge.c" ]] && install -m 0644 "$REPO/gfx/x11-kms-bridge.c" "$RFS/opt/kms/x11-kms-bridge.c"
 
     # CONSYS/WMT + gen4m Wi-Fi 固件
-    for fw in "$REPO"/gfx/firmware/WIFI_RAM_CODE_* "$REPO"/gfx/firmware/soc2_0_*_hdr.bin "$REPO"/gfx/firmware/*.cfg; do
+    for fw in "$REPO"/gfx/firmware/WIFI_RAM_CODE_* "$REPO"/gfx/firmware/soc2_0_*_hdr.bin "$REPO"/gfx/firmware/mt6631_fm_*.bin "$REPO"/gfx/firmware/*.cfg; do
         [[ -f "$fw" ]] || continue
         install -m 0644 "$fw" "$RFS/lib/firmware/$(basename "$fw")"
     done

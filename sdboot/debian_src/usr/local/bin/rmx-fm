@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+"""RMX2111 (MT6853 / MT6631) Hardware FM Radio CLI (/dev/fm + CONNSYS_I2S).
+
+Uses the stock MT6853 kernel /dev/fm ioctl interface (no proprietary userspace
+libs required; only /lib/firmware/{fm_cust.cfg,mt6631_fm_v1_patch.bin,
+mt6631_fm_v1_coeff.bin} extracted from vendor firmware).
+
+Note: Plug in 3.5mm wired headphones to act as the FM antenna for reception.
+
+Usage:
+  sudo rmx-fm info                     Show FM chip ID, RDS support, and I2S info
+  sudo rmx-fm scan [--rssi -95]        Scan 87.5-108.0 MHz and list strong stations
+  sudo rmx-fm tune <MHz> [--play]      Tune to frequency; with --play, stream live
+                                       audio via CONNSYS_I2S -> hw:0,11 -> PipeWire
+  sudo rmx-fm seek <up|down> <MHz>     Hardware seek from frequency
+"""
+import argparse
+import fcntl
+import os
+import signal
+import struct
+import subprocess
+import sys
+import time
+
+
+def _iowr_ptr(nr: int) -> int:
+    # Kernel fm_ioctl.h uses _IOWR(0xf5, nr, struct ...*) -> pointer size = 8 on arm64
+    return (3 << 30) | (8 << 16) | (0xF5 << 8) | nr
+
+
+FM_IOCTL_POWERUP = _iowr_ptr(0)
+FM_IOCTL_POWERDOWN = _iowr_ptr(1)
+FM_IOCTL_TUNE = _iowr_ptr(2)
+FM_IOCTL_SEEK = _iowr_ptr(3)
+FM_IOCTL_MUTE = _iowr_ptr(6)
+FM_IOCTL_GETRSSI = _iowr_ptr(7)
+FM_IOCTL_GETCHIPID = _iowr_ptr(10)
+FM_IOCTL_GETMONOSTERO = _iowr_ptr(13)
+FM_IOCTL_RDS_SUPPORT = _iowr_ptr(19)
+FM_IOCTL_GET_AUDIO_INFO = _iowr_ptr(48)
+
+BAND_CN_US = 1   # 87.5 - 108.0 MHz
+SPACE_100K = 1   # 100 kHz steps
+
+
+class FmTuner:
+    def __init__(self, dev="/dev/fm"):
+        self.fd = os.open(dev, os.O_RDWR)
+        self.powered = False
+
+    def close(self):
+        if self.powered:
+            try:
+                self.powerdown()
+            except OSError:
+                pass
+        if self.fd >= 0:
+            os.close(self.fd)
+            self.fd = -1
+
+    def get_chip_id(self) -> int:
+        buf = bytearray(2)
+        fcntl.ioctl(self.fd, FM_IOCTL_GETCHIPID, buf)
+        return struct.unpack("<H", buf)[0]
+
+    def get_rds_support(self) -> int:
+        buf = bytearray(4)
+        fcntl.ioctl(self.fd, FM_IOCTL_RDS_SUPPORT, buf)
+        return struct.unpack("<i", buf)[0]
+
+    def get_audio_info(self):
+        buf = bytearray(16)
+        fcntl.ioctl(self.fd, FM_IOCTL_GET_AUDIO_INFO, buf)
+        return struct.unpack("<iiii", buf)
+
+    def powerup(self, freq_mhz: float = 97.4) -> float:
+        freq_10k = int(round(freq_mhz * 100))
+        parm = bytearray(struct.pack("<BBBBBxH", 0, BAND_CN_US, SPACE_100K, 0, 0, freq_10k))
+        fcntl.ioctl(self.fd, FM_IOCTL_POWERUP, parm)
+        self.powered = True
+        _, _, _, _, _, f_out = struct.unpack("<BBBBBxH", parm)
+        return f_out / 100.0
+
+    def powerdown(self):
+        pd = bytearray(struct.pack("<i", 0))
+        fcntl.ioctl(self.fd, FM_IOCTL_POWERDOWN, pd)
+        self.powered = False
+
+    def tune(self, freq_mhz: float) -> float:
+        freq_10k = int(round(freq_mhz * 100))
+        parm = bytearray(struct.pack("<BBBBBxH", 0, BAND_CN_US, SPACE_100K, 0, 0, freq_10k))
+        fcntl.ioctl(self.fd, FM_IOCTL_TUNE, parm)
+        _, _, _, _, _, f_out = struct.unpack("<BBBBBxH", parm)
+        return f_out / 100.0
+
+    def seek(self, freq_mhz: float, up: bool = True) -> float:
+        freq_10k = int(round(freq_mhz * 100))
+        seekdir = 0 if up else 1
+        parm = bytearray(struct.pack("<BBBBBBH", 0, BAND_CN_US, SPACE_100K, 0, seekdir, 0, freq_10k))
+        fcntl.ioctl(self.fd, FM_IOCTL_SEEK, parm)
+        _, _, _, _, _, _, f_out = struct.unpack("<BBBBBBH", parm)
+        return f_out / 100.0
+
+    def set_mute(self, mute: bool):
+        buf = bytearray(struct.pack("<I", 1 if mute else 0))
+        fcntl.ioctl(self.fd, FM_IOCTL_MUTE, buf)
+
+    def get_rssi(self) -> int:
+        buf = bytearray(4)
+        fcntl.ioctl(self.fd, FM_IOCTL_GETRSSI, buf)
+        return struct.unpack("<i", buf)[0]
+
+    def get_stereo(self) -> bool:
+        buf = bytearray(2)
+        fcntl.ioctl(self.fd, FM_IOCTL_GETMONOSTERO, buf)
+        return struct.unpack("<H", buf)[0] != 0
+
+
+def set_connsys_i2s_route(enable: bool):
+    val = "1" if enable else "0"
+    for ctl in ("UL2_CH1 CONNSYS_I2S_CH1", "UL2_CH2 CONNSYS_I2S_CH2"):
+        subprocess.run(
+            ["amixer", "-c", "0", "-q", "cset", f"name={ctl}", val],
+            stderr=subprocess.DEVNULL,
+        )
+
+
+def cmd_info():
+    fm = FmTuner()
+    try:
+        cid = fm.get_chip_id()
+        f = fm.powerup(97.4)
+        rds = fm.get_rds_support()
+        ainfo = fm.get_audio_info()
+        rssi = fm.get_rssi()
+        print(f"chip_id     : 0x{cid:04x}")
+        print(f"powerup     : OK ({f:.2f} MHz, rssi={rssi} dBm)")
+        print(f"rds_support : {rds}")
+        print(f"audio_info  : path={ainfo[0]} (1=I2S) mode={ainfo[1]} rate_idx={ainfo[2]}")
+        print("antenna_tip : plug in 3.5mm wired headphones for FM reception")
+    finally:
+        fm.close()
+
+
+def cmd_scan(rssi_th: int, step_khz: int):
+    fm = FmTuner()
+    stations = []
+    try:
+        fm.powerup(87.5)
+        f_10k = 8750
+        step_10k = max(10, step_khz // 10)
+        print(f"Scanning 87.5-108.0 MHz (step={step_khz} kHz, threshold>={rssi_th} dBm)...")
+        while f_10k <= 10800:
+            mhz = f_10k / 100.0
+            fm.tune(mhz)
+            rssi = fm.get_rssi()
+            if rssi >= rssi_th:
+                st = "STEREO" if fm.get_stereo() else "MONO"
+                stations.append((mhz, rssi, st))
+                print(f"  {mhz:6.2f} MHz  RSSI={rssi:4d} dBm  {st}", flush=True)
+            f_10k += step_10k
+        print(f"Found {len(stations)} station(s) >= {rssi_th} dBm.")
+    finally:
+        fm.close()
+
+
+def cmd_seek(direction: str, start_mhz: float):
+    fm = FmTuner()
+    try:
+        fm.powerup(start_mhz)
+        found = fm.seek(start_mhz, up=(direction == "up"))
+        rssi = fm.get_rssi()
+        st = "STEREO" if fm.get_stereo() else "MONO"
+        print(f"seek {direction} from {start_mhz:.2f} -> {found:.2f} MHz (RSSI={rssi} dBm, {st})")
+    finally:
+        fm.close()
+
+
+def cmd_tune(freq_mhz: float, play: bool):
+    fm = FmTuner()
+    rec = None
+    ply = None
+    stopping = False
+
+    def handle_sig(_s, _f):
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGINT, handle_sig)
+    signal.signal(signal.SIGTERM, handle_sig)
+
+    try:
+        actual = fm.powerup(freq_mhz)
+        fm.set_mute(False)
+        rssi = fm.get_rssi()
+        st = "STEREO" if fm.get_stereo() else "MONO"
+        print(f"Tuned {actual:.2f} MHz (RSSI={rssi} dBm, {st})")
+
+        if not play:
+            return
+
+        print("Routing CONNSYS_I2S -> ALSA hw:0,11 -> PipeWire (Ctrl+C to stop)...", flush=True)
+        set_connsys_i2s_route(True)
+        rec = subprocess.Popen(
+            ["arecord", "-q", "-D", "hw:0,11", "-f", "S16_LE", "-r", "44100", "-c", "2", "-t", "raw"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        # Play via rmx user's PipeWire session if available, else direct aplay
+        if os.path.exists("/run/user/1000/pipewire-0") and subprocess.run(["which", "pw-cat"], capture_output=True).returncode == 0:
+            ply = subprocess.Popen(
+                [
+                    "setpriv", "--reuid=1000", "--regid=1000", "--clear-groups",
+                    "env", "XDG_RUNTIME_DIR=/run/user/1000",
+                    "pw-cat", "-p", "--format", "s16", "--rate", "44100", "--channels", "2", "-",
+                ],
+                stdin=rec.stdout,
+                stderr=subprocess.DEVNULL,
+            )
+        else:
+            ply = subprocess.Popen(
+                ["aplay", "-q", "-f", "S16_LE", "-r", "44100", "-c", "2", "-t", "raw"],
+                stdin=rec.stdout,
+                stderr=subprocess.DEVNULL,
+            )
+        rec.stdout.close()
+
+        while not stopping and rec.poll() is None and ply.poll() is None:
+            time.sleep(0.5)
+    finally:
+        for p in (ply, rec):
+            if p and p.poll() is None:
+                p.terminate()
+                try:
+                    p.wait(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+        if play:
+            set_connsys_i2s_route(False)
+        fm.close()
+
+
+def main():
+    if os.geteuid() != 0:
+        raise SystemExit("ERROR: rmx-fm must run as root (needs /dev/fm)")
+    ap = argparse.ArgumentParser(description="RMX2111 MT6631 Hardware FM Radio CLI")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("info")
+    p_scan = sub.add_parser("scan")
+    p_scan.add_argument("--rssi", type=int, default=-95, help="RSSI threshold in dBm (default -95)")
+    p_scan.add_argument("--step", type=int, default=200, help="Step in kHz (100 or 200, default 200)")
+    p_tune = sub.add_parser("tune")
+    p_tune.add_argument("freq", type=float, help="Frequency in MHz (e.g. 97.4)")
+    p_tune.add_argument("--play", action="store_true", help="Stream FM I2S audio via PipeWire")
+    p_seek = sub.add_parser("seek")
+    p_seek.add_argument("direction", choices=["up", "down"])
+    p_seek.add_argument("freq", type=float, default=87.5, nargs="?")
+    args = ap.parse_args()
+
+    if args.cmd == "info":
+        cmd_info()
+    elif args.cmd == "scan":
+        cmd_scan(args.rssi, args.step)
+    elif args.cmd == "tune":
+        cmd_tune(args.freq, args.play)
+    elif args.cmd == "seek":
+        cmd_seek(args.direction, args.freq)
+
+
+if __name__ == "__main__":
+    main()
